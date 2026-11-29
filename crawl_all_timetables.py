@@ -11,7 +11,9 @@
 用法示例：
   python crawl_all_timetables.py                        # 默认爬取明天(UTC+8 +1天)全国全量
   python crawl_all_timetables.py --date 2026-11-22      # 指定日期
-  python crawl_all_timetables.py --stations 北京,上海    # 仅爬取指定城市/车站相关车次
+  python crawl_all_timetables.py --scope province --province 福建   # 福建全省
+  python crawl_all_timetables.py --scope city --city 厦门 --station-mode all  # 厦门全市
+  python crawl_all_timetables.py --scope custom --station-mode mixed --stations "厦门,福州"  # 自定义混合多选
   python crawl_all_timetables.py --phase timetables     # 仅补齐库中尚缺时刻表的车次
   python crawl_all_timetables.py --all-db-trains        # 扫描 station_trains 全表历史全部车次
 """
@@ -33,7 +35,7 @@ ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from app import db
+from app import crawl_scope, db
 from app.crawler import CrawlCancelled, crawler, station_timetable_context
 
 DEFAULT_STATE = ROOT / "data" / "crawl_all_timetables_state.json"
@@ -97,11 +99,13 @@ class Logger:
 
 
 class ProgressTracker:
-    def __init__(self, phase: str, total: int, logger: Logger, report_sec: float = 30.0):
+    def __init__(self, phase: str, total: int, logger: Logger, report_sec: float = 30.0,
+                 progress_cb=None):
         self.phase = phase
         self.total = total
         self.logger = logger
         self.report_sec = max(1.0, float(report_sec))
+        self.progress_cb = progress_cb
         self.done = 0
         self.ok_count = 0
         self.fail_count = 0
@@ -128,12 +132,24 @@ class ProgressTracker:
             f"| 成功 {self.ok_count} 失败 {self.fail_count} "
             f"| 速度 {rate * 60:.1f}/分 | 已用 {fmt_sec(elapsed)} | 预计剩余 {fmt_sec(eta)}"
         )
+        if self.progress_cb:
+            self.progress_cb({
+                "phase": self.phase,
+                "done": self.done,
+                "total": self.total,
+                "ok": self.ok_count,
+                "failed": self.fail_count,
+                "elapsed_sec": round(elapsed, 3),
+                "eta_sec": None if eta == float("inf") else round(eta, 3),
+                "rate_per_min": round(rate * 60, 1),
+            })
         self.next_report = now + self.report_sec
 
 
-def load_state(state_path: Path, date: str, reset: bool = False) -> dict:
+def load_state(state_path: Path, date: str, reset: bool = False, scope_key: str = "nationwide") -> dict:
     fresh = {
         "date": date,
+        "scope_key": scope_key,
         "done_stations": [],
         "failed_stations": [],
         "done_trains": [],
@@ -143,7 +159,13 @@ def load_state(state_path: Path, date: str, reset: bool = False) -> dict:
         return fresh
     try:
         data = json.loads(state_path.read_text(encoding="utf-8"))
+        stored_scope = data.get("scope_key")
         if data.get("date") != date:
+            return fresh
+        if stored_scope is None:
+            if scope_key != "nationwide":
+                return fresh
+        elif stored_scope != scope_key:
             return fresh
         for k in ("done_stations", "failed_stations", "done_trains", "failed_trains"):
             if not isinstance(data.get(k), list):
@@ -161,30 +183,29 @@ def save_state(state_path: Path, state: dict):
     tmp.replace(state_path)
 
 
-def wait_out_maintenance(logger: Logger, ignore_maint: bool):
+def wait_out_maintenance(logger: Logger, ignore_maint: bool, cancel_event=None):
+    if cancel_event is not None and cancel_event.is_set():
+        raise CrawlCancelled("任务已取消")
     if ignore_maint or not in_maintenance():
         return
     logger.info("进入 12306 夜间维护时段（23:30–05:00），暂停等待恢复…")
     while not ignore_maint and in_maintenance():
-        time.sleep(60)
+        if cancel_event is not None:
+            if cancel_event.wait(60):
+                raise CrawlCancelled("任务已取消")
+        else:
+            time.sleep(60)
     logger.info("维护时段结束，继续爬取。")
 
 
-def select_target_stations(station_spec: str, offset: int, limit: int) -> list[dict]:
-    if station_spec.strip():
-        out, seen = [], set()
-        for raw_tok in station_spec.replace("，", ",").split(","):
-            tok = raw_tok.strip()
-            if not tok:
-                continue
-            matches = db.resolve_stations(tok, expand_city=True)
-            for s in matches:
-                if s["telecode"] not in seen:
-                    seen.add(s["telecode"])
-                    out.append(s)
-        stations = out
-    else:
-        stations = db.rows("SELECT telecode, name, city FROM stations ORDER BY telecode")
+def select_target_stations(station_spec: str, offset: int, limit: int, *,
+                           scope: str = "nationwide", province: str = "",
+                           city: str = "", station_mode: str = "all",
+                           telecodes: list[str] | None = None) -> list[dict]:
+    stations = crawl_scope.resolve_scope_stations(
+        scope=scope, province=province, city=city, station_mode=station_mode,
+        query=station_spec, telecodes=telecodes,
+    )
     if offset > 0:
         stations = stations[offset:]
     if limit > 0:
@@ -260,23 +281,52 @@ def run_crawl(
     all_db_trains: bool = False,
     ignore_maintenance: bool = False,
     report_sec: float = 30.0,
-    state_path: Path = DEFAULT_STATE,
+    state_path: Path | None = None,
     log_path: Path = DEFAULT_LOG,
     reset_state: bool = False,
+    scope: str = "nationwide",
+    province: str = "",
+    city: str = "",
+    station_mode: str | None = None,
+    telecodes: list[str] | None = None,
+    cancel_event=None,
+    progress_cb=None,
+    max_stations: int | None = None,
 ) -> dict:
     target_date = normalize_date(date)
+    scope = crawl_scope.normalize_scope(scope)
+    station_mode = crawl_scope.normalize_mode(
+        station_mode or ("name" if scope == "nationwide" and stations else "all")
+    )
+    scope_key = crawl_scope.scope_fingerprint(
+        scope=scope, province=province, city=city, station_mode=station_mode,
+        query=stations, telecodes=telecodes,
+    )
+    if state_path is None:
+        state_path = DEFAULT_STATE if scope_key == "nationwide" else DEFAULT_STATE.with_name(
+            f"crawl_all_timetables_{scope_key}.json"
+        )
+    else:
+        state_path = Path(state_path)
     db.init_db()
+    crawler.set_cancel_event(cancel_event)
     if interval is not None:
         crawler.set_rate("manual", interval)
     else:
         crawler.set_rate(rate_mode)
 
     logger = Logger(log_path)
-    state = load_state(state_path, target_date, reset=reset_state)
+    state = load_state(state_path, target_date, reset=reset_state, scope_key=scope_key)
 
     summary = {
         "date": target_date,
         "phase": phase,
+        "scope": scope,
+        "province": crawl_scope.normalize_province(province),
+        "city": crawl_scope.normalize_city(city),
+        "station_mode": station_mode,
+        "scope_key": scope_key,
+        "state_path": str(state_path),
         "stations_total": 0,
         "screens_crawled": 0,
         "screens_skipped": 0,
@@ -288,13 +338,15 @@ def run_crawl(
     }
 
     logger.info(
-        f"==== 全国车次与时刻表全量爬取启动 | 日期={target_date} | 阶段={phase} "
+        f"==== 车次与时刻表爬取启动 | 日期={target_date} | 阶段={phase} | 范围={scope_key} "
         f"| 强制重爬={force} | 全库车次={all_db_trains} ===="
     )
+    if progress_cb:
+        progress_cb({"phase": "init", "done": 0, "total": 0, "summary": summary})
 
     try:
         # 1. 站名表同步
-        if phase in ("all", "stations") and (refresh_stations or phase == "stations"):
+        if phase in ("all", "stations", "screens") and (refresh_stations or phase == "stations"):
             try:
                 res = crawler.crawl_stations()
                 logger.info(f"[stations] 官方站名表同步完成：解析 {res.get('parsed', 0)} 站，入库 {res.get('saved', 0)} 站")
@@ -308,13 +360,21 @@ def run_crawl(
             summary["stations_total"] = db.rows("SELECT COUNT(*) c FROM stations")[0]["c"]
             return summary
 
-        target_stations = select_target_stations(stations, offset, limit)
+        target_stations = select_target_stations(
+            stations, offset, limit, scope=scope, province=province, city=city,
+            station_mode=station_mode, telecodes=telecodes,
+        )
+        if max_stations is not None and len(target_stations) > max_stations:
+            raise ValueError(f"所选范围共 {len(target_stations)} 站，超过单任务 {max_stations} 站上限，请缩小范围")
         summary["stations_total"] = len(target_stations)
         if not target_stations:
             logger.info("未匹配到任何目标车站，结束。")
             return summary
 
-        logger.info(f"目标车站数：{len(target_stations)}" + (f"（筛选：{stations}）" if stations else "（全国全量）"))
+        scope_label = "全国全量" if scope == "nationwide" and not stations else (
+            f"{province or ''}{city or ''} {station_mode}" + (f" 查询={stations}" if stations else "")
+        )
+        logger.info(f"目标车站数：{len(target_stations)}（范围：{scope_label}）")
 
         # 2. 车站大屏（全部经由车次）
         if phase in ("all", "screens"):
@@ -341,13 +401,16 @@ def run_crawl(
             logger.info(
                 f"[screens] 待爬车站 {len(todo_stations)} 个（跳过已完成/已过滤 {summary['screens_skipped']} 个）"
             )
-            tracker = ProgressTracker("screens", len(todo_stations), logger, report_sec=report_sec)
+            tracker = ProgressTracker("screens", len(todo_stations), logger, report_sec=report_sec,
+                                      progress_cb=progress_cb)
             done_set = set(state["done_stations"])
             fail_set = set(state["failed_stations"])
 
             try:
                 for idx, s in enumerate(todo_stations, 1):
-                    wait_out_maintenance(logger, ignore_maintenance)
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise CrawlCancelled("任务已取消")
+                    wait_out_maintenance(logger, ignore_maintenance, cancel_event)
                     tc, name = s["telecode"], s["name"]
                     ok = True
                     try:
@@ -384,8 +447,9 @@ def run_crawl(
 
         # 3. 去重车次完整时刻表
         if phase in ("all", "timetables"):
-            wait_out_maintenance(logger, ignore_maintenance)
-            filter_tcs = [s["telecode"] for s in target_stations] if stations.strip() else None
+            wait_out_maintenance(logger, ignore_maintenance, cancel_event)
+            unrestricted = scope == "nationwide" and not province and not city and station_mode == "all" and not stations and not telecodes
+            filter_tcs = None if unrestricted else [s["telecode"] for s in target_stations]
             targets = collect_timetable_targets(target_date, filter_tcs, all_db_trains, force)
 
             done_tt = set() if force else set(state["done_trains"])
@@ -401,13 +465,16 @@ def run_crawl(
             logger.info(
                 f"[timetables] 库内待爬车次 {len(todo_trains)} 个（跳过已存在/已处理 {summary['timetables_skipped']} 个）"
             )
-            tracker = ProgressTracker("timetables", len(todo_trains), logger, report_sec=report_sec)
+            tracker = ProgressTracker("timetables", len(todo_trains), logger, report_sec=report_sec,
+                                      progress_cb=progress_cb)
             done_set = set(state["done_trains"])
             fail_set = set(state["failed_trains"])
 
             try:
                 for idx, r in enumerate(todo_trains, 1):
-                    wait_out_maintenance(logger, ignore_maintenance)
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise CrawlCancelled("任务已取消")
+                    wait_out_maintenance(logger, ignore_maintenance, cancel_event)
                     tn = r["train_no"]
                     code = r.get("code") or tn
                     f_tc = r.get("start_tc")
@@ -465,6 +532,9 @@ def run_crawl(
         logger.info(
             f"==== 爬取结束 | 库内车站={st_cnt} | 大屏记录={scr_cnt} | 时刻表停站={ts_cnt} | 时刻表车次数={ts_trains} ===="
         )
+        if progress_cb:
+            progress_cb({"phase": "done", "done": summary["stations_total"],
+                         "total": summary["stations_total"], "summary": summary})
         return summary
 
     except (KeyboardInterrupt, CrawlCancelled):
@@ -473,6 +543,7 @@ def run_crawl(
         logger.info("任务已手动中断（断点已保存，重启可自动续爬）")
         return summary
     finally:
+        crawler.set_cancel_event(None)
         db.close_conn()
 
 
@@ -481,7 +552,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--date", "-d", default=None, help="目标乘车日期 YYYY-MM-DD（缺省为北京时间明天）")
     p.add_argument("--phase", choices=("all", "stations", "screens", "timetables"), default="all",
                    help="执行阶段（默认 all：站名表 -> 车站大屏 -> 车次时刻表）")
-    p.add_argument("--stations", default="", help="可选：逗号分隔车站/城市/电报码，只爬该范围（留空则全国全部车站）")
+    p.add_argument("--stations", default="", help="可选：五档选站查询词/逗号分隔车站或城市；与 --scope/--province/--city 组合使用")
+    p.add_argument("--scope", choices=("nationwide", "province", "city", "custom"), default="nationwide",
+                   help="爬取范围：全国/省份/城市/自定义（默认 nationwide）")
+    p.add_argument("--province", default="", help="省份名称，如 福建/山东省")
+    p.add_argument("--city", default="", help="城市名称，如 厦门/泉州市")
+    p.add_argument("--station-mode", choices=("single", "name", "string", "mixed", "all"), default=None,
+                   help="五档选站：single/name/string/mixed/all；范围=省份或城市且查询词为空时 all 表示全部")
+    p.add_argument("--telecode", action="append", default=[], help="自定义范围电报码，可重复传入")
+    p.add_argument("--state", default=None, help="断点文件路径；默认按范围指纹隔离")
     p.add_argument("--offset", type=int, default=0, help="车站起始偏移量（分批爬取用）")
     p.add_argument("--limit", type=int, default=0, help="最多爬取车站数量（0 表示不限）")
     p.add_argument("--skip-stations-sync", action="store_true", help="跳过启动时联网更新 station_name.js")
@@ -503,6 +582,12 @@ def main(argv: list[str] | None = None) -> int:
         date=args.date,
         phase=args.phase,
         stations=args.stations,
+        scope=args.scope,
+        province=args.province,
+        city=args.city,
+        station_mode=args.station_mode,
+        telecodes=args.telecode,
+        state_path=Path(args.state) if args.state else None,
         offset=args.offset,
         limit=args.limit,
         refresh_stations=not args.skip_stations_sync,

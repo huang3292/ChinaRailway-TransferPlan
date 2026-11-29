@@ -20,8 +20,9 @@ except ImportError:
         pass
 
     class _StdlibResponse:
-        def __init__(self, status_code: int, body: bytes, charset: str = "utf-8"):
+        def __init__(self, status_code: int, body: bytes, charset: str = "utf-8", headers=None):
             self.status_code = status_code
+            self.headers = dict(headers or {})
             self._body = body
             self.text = body.decode(charset or "utf-8", errors="replace")
 
@@ -53,10 +54,10 @@ except ImportError:
             try:
                 with self._opener.open(req, timeout=timeout) as resp:
                     charset = resp.headers.get_content_charset() or "utf-8"
-                    return _StdlibResponse(resp.status, resp.read(), charset)
+                    return _StdlibResponse(resp.status, resp.read(), charset, resp.headers)
             except urllib.error.HTTPError as e:
                 charset = e.headers.get_content_charset() if e.headers else "utf-8"
-                return _StdlibResponse(e.code, e.read(), charset or "utf-8")
+                return _StdlibResponse(e.code, e.read(), charset or "utf-8", e.headers)
             except (urllib.error.URLError, TimeoutError, OSError) as e:
                 raise _StdlibRequestException(str(e)) from e
 
@@ -75,6 +76,10 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
 KYFW = "https://kyfw.12306.cn"
 MOBILE = "https://mobile.12306.cn"
+TRANSFER_FACILITY_URL = (
+    f"{MOBILE}/wxxcx/openplatform-inner/miniprogram/wifiapps/appFrontEnd/v2/"
+    "lounge/open-smooth-common/stationEquipment/getStationEquipmentInfoList"
+)
 MIN_INTERVAL = 1.0    # 初始/默认请求间隔（秒）
 MIN_FLOOR = 0.4       # 智能模式最快间隔
 MAX_CEIL = 12.0       # 智能模式最慢间隔（触发风控后）
@@ -104,6 +109,8 @@ class Crawler:
         self._lock = threading.Lock()
         self._req_lock = threading.Lock()
         self._cancel_tls = threading.local()
+        # WHY: 请求串行但后续解析可跨线程；元数据按线程保存，避免并发抓取串用状态码/响应头。
+        self._http_tls = threading.local()
         self._last = 0.0
         self._left_ticket_url = None
         self._inited = False
@@ -188,17 +195,66 @@ class Crawler:
                     return
             self._sleep(min(wait, 0.25), ev)
 
+    def _remember_http(self, method, url, *, params=None, data=None, resp=None):
+        self._http_tls.meta = {
+            "url": url,
+            "method": method,
+            "params": params,
+            "data": data,
+            "http_status": getattr(resp, "status_code", None),
+            "response_headers": dict(getattr(resp, "headers", None) or {}),
+        }
+
+    def _take_http_meta(self):
+        meta = getattr(self._http_tls, "meta", None)
+        self._http_tls.meta = None
+        return meta
+
+    def _archive_http_error(self, method, url, *, params=None, data=None, error, resp=None):
+        meta = self._take_http_meta()
+        if meta is None:
+            self._remember_http(method, url, params=params, data=data, resp=resp)
+            meta = self._take_http_meta()
+        # WHY: 非 JSON/HTTP 失败不能走 ingest；仍保存 URL、方法、请求参数和错误正文，
+        # 否则风控页、代理错误页与真正空数据无法区分，也无法离线复盘。
+        request_params = {
+            "url": meta.get("url") or url,
+            "method": meta.get("method") or method,
+            "params": meta.get("params"),
+            "data": meta.get("data"),
+        }
+        payload = getattr(resp, "text", None) or str(error)
+        db.archive_raw("http_error", payload, request_params, "crawl",
+                       http_meta=meta, error=str(error))
+
+    def _archive_business_error(self, url: str, payload, error):
+        meta = self._take_http_meta() or {}
+        request_params = {
+            "url": meta.get("url") or url,
+            "method": meta.get("method") or "",
+            "params": meta.get("params"),
+            "data": meta.get("data"),
+        }
+        db.archive_raw("http_error", json.dumps(payload, ensure_ascii=False), request_params,
+                       "crawl", http_meta=meta, error=str(error))
+
     def _request(self, method: str, url: str, *, params=None, data=None, referer=None,
                  cancel_event: threading.Event | None = None):
         headers = {"Referer": referer} if referer else {}
         last_err = None
+        last_resp = None
+        self._http_tls.meta = None
         for attempt in range(3):
             self._check_cancel(cancel_event)
+            last_resp = None
+            self._http_tls.meta = None
             with self._req_lock:
                 self._throttle(cancel_event)
                 try:
                     resp = self.session.request(method, url, params=params, data=data,
                                                 headers=headers, timeout=20)
+                    last_resp = resp
+                    self._remember_http(method, url, params=params, data=data, resp=resp)
                     if resp.status_code in (403, 429):
                         self._note_throttled()
                         resp.raise_for_status()
@@ -209,9 +265,21 @@ class Crawler:
                     raise
                 except requests.RequestException as e:
                     last_err = e
+                    if last_resp is None:
+                        last_resp = getattr(e, "response", None)
                     self._note_throttled()
-            self._sleep(2 * (attempt + 1), cancel_event)
-        raise CrawlError(f"请求失败 {url}: {last_err}{_maint_hint()}")
+            try:
+                self._sleep(2 * (attempt + 1), cancel_event)
+            except CrawlCancelled:
+                if last_err is not None:
+                    self._archive_http_error(method, url, params=params, data=data,
+                                             error=f"请求失败 {url}: {last_err}", resp=last_resp)
+                raise
+        reason = f"请求失败 {url}: {last_err}{_maint_hint()}"
+        # WHY: 三次重试只留一条最终失败，避免一次业务失败被重复计为三次 HTTP 故障。
+        self._archive_http_error(method, url, params=params, data=data,
+                                 error=reason, resp=last_resp)
+        raise CrawlError(reason)
 
     def reset_session(self):
         """重置 HTTP 会话与左票初始化状态，用于会话失效自愈或人工排障。"""
@@ -226,21 +294,28 @@ class Crawler:
             self._inited = False
 
     def _json(self, method, url, **kw):
+        self._http_tls.meta = None
         resp = self._request(method, url, **kw)
+        self._remember_http(method, url, params=kw.get("params"), data=kw.get("data"), resp=resp)
         try:
             return resp.json()
-        except ValueError:
+        except ValueError as e:
             # 遇到非 JSON（如登录跳转/维护 HTML）时清除初始化标记，触发上层重初始化
             with self._req_lock:
                 self._inited = False
             self._note_throttled()
-            raise CrawlError(f"{url} 返回非 JSON（可能被风控或跳转维护页）{_maint_hint()}")
+            reason = f"{url} 返回非 JSON（可能被风控或跳转维护页）{_maint_hint()}"
+            self._archive_http_error(method, url, params=kw.get("params"), data=kw.get("data"),
+                                     error=reason, resp=resp)
+            raise CrawlError(reason) from e
 
     def ensure_init(self) -> str:
         with self._req_lock:
             if self._inited and self._left_ticket_url:
                 return self._left_ticket_url
         resp = self._request("GET", f"{KYFW}/otn/leftTicket/init")
+        db.archive_raw("left_ticket_init", resp.text, {"url": f"{KYFW}/otn/leftTicket/init"},
+                       "crawl", http_meta=self._take_http_meta())
         m = re.search(r"CLeftTicketUrl\s*=\s*'([^']+)'", resp.text)
         with self._req_lock:
             self._left_ticket_url = m.group(1) if m else "leftTicket/query"
@@ -250,7 +325,65 @@ class Crawler:
     # ---- 车站站名表 ----
     def crawl_stations(self) -> dict:
         resp = self._request("GET", f"{KYFW}/otn/resources/js/framework/station_name.js")
-        return importer.ingest(resp.text, "stations", source="crawl")
+        return importer.ingest(resp.text, "stations", source="crawl",
+                               http_meta=self._take_http_meta())
+
+    def crawl_transfer_facilities(self, telecodes: list[str], *, cancel_event=None,
+                                  progress_cb=None) -> dict:
+        """批量同步官方小程序“中转换乘”设施清单；每批最多 100 站。"""
+        tcs = list(dict.fromkeys(str(tc).strip().upper() for tc in telecodes if str(tc).strip()))
+        result = {"requested": len(tcs), "listed": 0, "not_listed": 0, "unknown": 0,
+                  "requests": 0, "raw_ids": [], "errors": []}
+        if not tcs:
+            return result
+        done = 0
+        for start in range(0, len(tcs), 100):
+            self._check_cancel(cancel_event)
+            chunk = tcs[start:start + 100]
+            params = {"stationTelecode": ",".join(chunk), "reqType": "json"}
+            try:
+                payload = self._json(
+                    "GET", TRANSFER_FACILITY_URL, params=params,
+                    referer=f"{MOBILE}/wxxcx/",
+                    cancel_event=cancel_event,
+                )
+                content = payload.get("content") if isinstance(payload, dict) else None
+                data = content.get("data") if isinstance(content, dict) else None
+                facility = next(
+                    (x for x in data if isinstance(x, dict) and
+                     (x.get("code") == 4 or x.get("title") == "中转换乘")),
+                    None,
+                ) if isinstance(data, list) else None
+                if payload.get("status") != 0 or facility is None:
+                    reason = f"车站设施返回异常: {str(payload)[:200]}{_maint_hint()}"
+                    self._archive_business_error(TRANSFER_FACILITY_URL, payload, reason)
+                    raise CrawlError(reason)
+                listed = {
+                    str(s.get("stationTelecode") or "").strip().upper()
+                    for s in facility.get("stationList") or []
+                    if isinstance(s, dict) and s.get("stationTelecode")
+                }
+                records = [
+                    {"telecode": tc, "status": "listed" if tc in listed else "not_listed"}
+                    for tc in chunk
+                ]
+                raw_text = json.dumps(payload, ensure_ascii=False)
+                raw_id = db.archive_raw("station_facilities", raw_text, params, "crawl",
+                                        http_meta=self._take_http_meta())
+                db.update_transfer_facilities(records, source="official")
+                result["requests"] += 1
+                result["raw_ids"].append(raw_id)
+                result["listed"] += sum(1 for r in records if r["status"] == "listed")
+                result["not_listed"] += sum(1 for r in records if r["status"] == "not_listed")
+            except CrawlCancelled:
+                raise
+            except (CrawlError, ValueError, KeyError, TypeError) as e:
+                result["unknown"] += len(chunk)
+                result["errors"].append(f"设施批次 {start // 100 + 1} 失败：{e}")
+            done += len(chunk)
+            if progress_cb:
+                progress_cb(done, len(tcs), f"换乘设施清单 {done}/{len(tcs)}")
+        return result
 
     # ---- 车站经由的所有车次（车站大屏，含到发时刻/跨天数/开行日期） ----
     def crawl_station_trains(self, telecode: str, date: str) -> dict:
@@ -261,30 +394,43 @@ class Crawler:
             msg = str(payload.get("errorMsg") or payload.get("messages") or "")
             if not any(k in msg for k in ("无数据", "暂无", "不存在")):
                 self._note_throttled()
-            raise CrawlError(f"车站大屏返回异常: {str(payload)[:200]}{_maint_hint()}")
+                reason = f"车站大屏返回异常: {str(payload)[:200]}{_maint_hint()}"
+                self._archive_business_error(f"{MOBILE}/wxxcx/wechat/bigScreen/queryTrainByStation",
+                                             payload, reason)
+                raise CrawlError(reason)
         return importer.ingest(json.dumps(payload, ensure_ascii=False), "station_screen",
-                               ctx={"station": telecode, "date": date}, source="crawl")
+                               ctx={"station": telecode, "date": date}, source="crawl",
+                               http_meta=self._take_http_meta())
 
     # ---- 车次时刻表（全部经停站） ----
     def crawl_timetable(self, train_no: str, date: str,
                         from_telecode: str, to_telecode: str) -> dict:
+        tt_url = f"{KYFW}/otn/czxx/queryByTrainNo"
         payload = self._json(
-            "GET", f"{KYFW}/otn/czxx/queryByTrainNo",
+            "GET", tt_url,
             params={"train_no": train_no, "from_station_telecode": from_telecode,
                     "to_station_telecode": to_telecode, "depart_date": date},
             referer=f"{KYFW}/otn/leftTicket/init")
         ctx = {"train_no": train_no, "date": date}
         try:
             return importer.ingest(json.dumps(payload, ensure_ascii=False),
-                                   "train_stops", ctx=ctx, source="crawl")
-        except ValueError:
-            # 网页接口失败时退回小程序停站接口
+                                   "train_stops", ctx=ctx, source="crawl",
+                                   http_meta=self._take_http_meta())
+        except ValueError as e:
+            # 网页接口失败时退回小程序停站接口；原响应仍留档，避免失败原因丢失。
+            self._archive_business_error(tt_url, payload, e)
+            stop_url = f"{MOBILE}/wxxcx/wechat/ticketInfo/getStopStation"
             payload = self._json(
-                "POST", f"{MOBILE}/wxxcx/wechat/ticketInfo/getStopStation",
+                "POST", stop_url,
                 data={"train_no": train_no, "train_date": date.replace("-", ""),
                       "f_station_telcode": from_telecode})
-            return importer.ingest(json.dumps(payload, ensure_ascii=False),
-                                   "train_stops", ctx=ctx, source="crawl")
+            try:
+                return importer.ingest(json.dumps(payload, ensure_ascii=False),
+                                       "train_stops", ctx=ctx, source="crawl",
+                                       http_meta=self._take_http_meta())
+            except ValueError as stop_err:
+                self._archive_business_error(stop_url, payload, stop_err)
+                raise
 
     # ---- 站间余票（含车次/时刻/席别余票） ----
     def crawl_tickets(self, from_telecode: str, to_telecode: str, date: str) -> dict:
@@ -316,10 +462,12 @@ class Crawler:
             msgs = str(payload.get("messages") or "")
             if not any(k in msgs for k in ("预售", "日期", "暂无", "不存在", "没有")):
                 self._note_throttled()
-            raise CrawlError(f"余票查询返回异常: {str(payload)[:200]}{_maint_hint()}")
+            reason = f"余票查询返回异常: {str(payload)[:200]}{_maint_hint()}"
+            self._archive_business_error(f"{KYFW}/otn/{lt_url}", payload, reason)
+            raise CrawlError(reason)
         return importer.ingest(json.dumps(payload, ensure_ascii=False), "left_ticket",
                                ctx={"from": from_telecode, "to": to_telecode, "date": date},
-                               source="crawl")
+                               source="crawl", http_meta=self._take_http_meta())
 
     # ---- 票价 ----
     def crawl_price(self, train_no: str, from_station_no: str, to_station_no: str,
@@ -346,12 +494,14 @@ class Crawler:
             msgs = str(payload.get("messages") or "")
             if not any(k in msgs for k in ("暂无", "不存在", "预售")):
                 self._note_throttled()
-            raise CrawlError(f"票价查询返回异常: {str(payload)[:200]}{_maint_hint()}")
+            reason = f"票价查询返回异常: {str(payload)[:200]}{_maint_hint()}"
+            self._archive_business_error(f"{KYFW}/otn/leftTicket/queryTicketPrice", payload, reason)
+            raise CrawlError(reason)
         return importer.ingest(json.dumps(payload, ensure_ascii=False), "price",
                                ctx={"train_no": train_no, "date": date,
                                     "from_station_no": from_station_no,
                                     "to_station_no": to_station_no},
-                               source="crawl")
+                               source="crawl", http_meta=self._take_http_meta())
 
 
 crawler = Crawler()

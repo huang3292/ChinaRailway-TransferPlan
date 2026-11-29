@@ -4,12 +4,19 @@ import re
 import sqlite3
 import threading
 from contextlib import contextmanager
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-DB_PATH = Path(__file__).resolve().parent.parent / "data" / "rail.db"
-CN_TZ = ZoneInfo("Asia/Shanghai")
+from . import paths
+
+DB_PATH = paths.data_dir() / "rail.db"
+try:
+    CN_TZ = ZoneInfo("Asia/Shanghai")
+except ZoneInfoNotFoundError:
+    # WHY: Windows 精简包/Termux 可能没有 IANA 时区库；项目处理的是现代中国日期，
+    # 全国固定 UTC+8 且无夏令时，用固定时区可避免额外依赖 tzdata。
+    CN_TZ = timezone(timedelta(hours=8), "Asia/Shanghai")
 
 _local = threading.local()
 _gen_lock = threading.Lock()
@@ -18,6 +25,7 @@ _data_gen = 0
 
 MAX_TRANSFER_GROUP_MEMBERS = 30
 MIN_TRANSFER_GROUP_EXTRA_MIN = 5
+TRANSFER_FACILITY_STATUSES = ("listed", "not_listed", "unknown")
 
 
 def bump_data_version() -> int:
@@ -71,7 +79,11 @@ CREATE TABLE IF NOT EXISTS stations(
   transit_zone_id TEXT DEFAULT '',
   nearest_rail_stop_distance_m INTEGER,
   rail_access_mode TEXT DEFAULT 'none',
-  is_major_hub INTEGER NOT NULL DEFAULT 0
+  is_major_hub INTEGER NOT NULL DEFAULT 0,
+  transfer_facility_status TEXT DEFAULT 'unknown',
+  transfer_facility_source TEXT DEFAULT '',
+  transfer_facility_checked_at TEXT DEFAULT '',
+  transfer_facility_note TEXT DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_stations_name ON stations(name);
 
@@ -96,7 +108,21 @@ CREATE TABLE IF NOT EXISTS raw_payloads(
   params TEXT,
   source TEXT NOT NULL,
   fetched_at TEXT NOT NULL,
-  payload TEXT NOT NULL
+  payload TEXT NOT NULL,
+  -- WHY: 状态码/响应头用于还原风控、跳转与限流现场；error 区分 HTTP 失败和正常空结果。
+  http_status INTEGER,
+  response_headers TEXT,
+  error TEXT
+);
+
+-- WHY: 空大屏也是权威结果；没有这张覆盖表，旧时刻表会在该站该日已确认无车时仍被平移显示。
+CREATE TABLE IF NOT EXISTS station_screen_coverage(
+  station_telecode TEXT NOT NULL,
+  service_date TEXT NOT NULL,
+  status TEXT NOT NULL,
+  fetched_at TEXT NOT NULL,
+  raw_id INTEGER,
+  PRIMARY KEY(station_telecode, service_date)
 );
 
 CREATE TABLE IF NOT EXISTS station_trains(
@@ -277,6 +303,12 @@ def tx(bump: bool = True):
 def init_db():
     with _write_lock, tx() as conn:
         conn.executescript(SCHEMA)
+        # WHY: CREATE TABLE IF NOT EXISTS 不会给旧 raw_payloads 补列；必须显式迁移，
+        # 否则历史留档仍可读取，但新响应无法记录 HTTP 状态、响应头与失败原因。
+        raw_cols = {r[1] for r in conn.execute("PRAGMA table_info(raw_payloads)")}
+        for c, typ in (("http_status", "INTEGER"), ("response_headers", "TEXT"), ("error", "TEXT")):
+            if c not in raw_cols:
+                conn.execute(f"ALTER TABLE raw_payloads ADD COLUMN {c} {typ}")
         cols = {r[1] for r in conn.execute("PRAGMA table_info(station_trains)")}
         added = [c for c in ("start_start_time", "end_arrive_time", "running_time", "distance",
                              "train_style", "jiaolu_train_style", "train_flag") if c not in cols]
@@ -301,6 +333,12 @@ def init_db():
             ("nearest_rail_stop_distance_m", "INTEGER"),
             ("rail_access_mode", "TEXT DEFAULT 'none'"),
             ("is_major_hub", "INTEGER NOT NULL DEFAULT 0"),
+            # WHY: 官方设施清单只表示“是否列出中转换乘”，未列出不等于物理上不可换乘；
+            # 因此保留 unknown/manual 来源，该字段只作提示，绝不参与搜索剪枝或自动放行。
+            ("transfer_facility_status", "TEXT DEFAULT 'unknown'"),
+            ("transfer_facility_source", "TEXT DEFAULT ''"),
+            ("transfer_facility_checked_at", "TEXT DEFAULT ''"),
+            ("transfer_facility_note", "TEXT DEFAULT ''"),
         )
         for c, typ in st_migrations:
             if c not in st_cols:
@@ -322,6 +360,16 @@ def init_db():
             conn.execute("ALTER TABLE transfer_pair_overrides ADD COLUMN updated_at TEXT DEFAULT ''")
         # 覆盖索引：让 tickets LEFT JOIN raw_payloads 取 fetched_at 时无需读取 raw_payloads 巨型 payload 叶子页
         conn.execute("CREATE INDEX IF NOT EXISTS idx_rp_id_fetched ON raw_payloads(id, fetched_at)")
+        # 首次引入覆盖表时，从已有非空大屏回填；历史空结果无法仅凭业务表复原，后续抓取会补齐。
+        if not conn.execute("SELECT 1 FROM station_screen_coverage LIMIT 1").fetchone():
+            conn.execute(
+                """INSERT OR IGNORE INTO station_screen_coverage
+                     (station_telecode,service_date,status,fetched_at,raw_id)
+                   SELECT DISTINCT st.station_telecode,st.station_train_date,'ok',
+                          COALESCE(r.fetched_at,''),st.raw_id
+                   FROM station_trains st LEFT JOIN raw_payloads r ON r.id=st.raw_id
+                   WHERE st.station_train_date IS NOT NULL AND st.station_train_date<>''"""
+            )
     if added:
         _backfill_screen()
     if tk_added:
@@ -373,12 +421,28 @@ def rows(sql, params=()):
     return [dict(r) for r in get_conn().execute(sql, params).fetchall()]
 
 
-def archive_raw(api_type: str, payload: str, params: dict, source: str) -> int:
+def _raw_http_fields(http_meta: dict | None) -> tuple[int | None, str | None]:
+    meta = http_meta or {}
+    status = meta.get("http_status")
+    try:
+        status = int(status) if status is not None else None
+    except (TypeError, ValueError):
+        status = None
+    headers = meta.get("response_headers")
+    headers_json = None if headers is None else json.dumps(headers, ensure_ascii=False)
+    return status, headers_json
+
+
+def archive_raw(api_type: str, payload: str, params: dict, source: str,
+                http_meta: dict | None = None, error: str | None = None) -> int:
+    http_status, response_headers = _raw_http_fields(http_meta)
     with _write_lock, tx() as conn:
         cur = conn.execute(
-            "INSERT INTO raw_payloads(api_type,params,source,fetched_at,payload) VALUES(?,?,?,?,?)",
+            """INSERT INTO raw_payloads(api_type,params,source,fetched_at,payload,
+                   http_status,response_headers,error) VALUES(?,?,?,?,?,?,?,?)""",
             (api_type, json.dumps(params, ensure_ascii=False), source,
-             cn_now().isoformat(timespec="seconds"), payload),
+             cn_now().isoformat(timespec="seconds"), payload,
+             http_status, response_headers, error),
         )
         return cur.lastrowid
 
@@ -397,11 +461,14 @@ def clear_cache(before_date: str | None = None, include_raw: bool = False) -> di
                 "DELETE FROM tickets WHERE train_date != '' AND train_date < ?", (before_date,)).rowcount
             deleted["prices"] = conn.execute(
                 "DELETE FROM prices WHERE train_date != '' AND train_date < ?", (before_date,)).rowcount
+            deleted["station_screen_coverage"] = conn.execute(
+                "DELETE FROM station_screen_coverage WHERE service_date != '' AND service_date < ?",
+                (before_date,)).rowcount
             if include_raw:
                 deleted["raw_payloads"] = conn.execute(
                     "DELETE FROM raw_payloads WHERE substr(fetched_at, 1, 10) < ?", (before_date,)).rowcount
         else:
-            for tbl in ("station_trains", "train_stops", "tickets", "prices"):
+            for tbl in ("station_trains", "station_screen_coverage", "train_stops", "tickets", "prices"):
                 deleted[tbl] = conn.execute(f"DELETE FROM {tbl}").rowcount
             if include_raw:
                 deleted["raw_payloads"] = conn.execute("DELETE FROM raw_payloads").rowcount
@@ -849,6 +916,83 @@ def list_rail_stops(city: str = "") -> list[dict]:
     if city:
         return rows("SELECT * FROM rail_transit_stops WHERE city=? ORDER BY name", (city,))
     return rows("SELECT * FROM rail_transit_stops")
+
+
+def update_transfer_facilities(items: list[dict], source: str = "official") -> int:
+    if not items:
+        return 0
+    src = "manual" if source == "manual" else "official"
+    now_str = cn_now().isoformat(timespec="seconds")
+    payload = []
+    for it in items:
+        status = str(it.get("status") or "unknown").strip().lower()
+        if status not in TRANSFER_FACILITY_STATUSES:
+            raise ValueError("transfer_facility_status 必须为 listed / not_listed / unknown")
+        tc = str(it.get("telecode") or "").strip().upper()
+        if not tc:
+            continue
+        payload.append((status, src, now_str, str(it.get("note") or "").strip(), tc))
+    if not payload:
+        return 0
+    with _write_lock, tx(bump=True) as conn:
+        conn.executemany(
+            """UPDATE stations
+               SET transfer_facility_status=?, transfer_facility_source=?,
+                   transfer_facility_checked_at=?, transfer_facility_note=?
+               WHERE telecode=?""",
+            payload,
+        )
+    return len(payload)
+
+
+def set_transfer_facility_manual(telecode: str, status: str, note: str = "") -> dict:
+    tc = (telecode or "").strip().upper()
+    st = str(status or "").strip().lower()
+    if st not in TRANSFER_FACILITY_STATUSES:
+        raise ValueError("换乘设施状态必须为 listed / not_listed / unknown")
+    if not rows("SELECT 1 FROM stations WHERE telecode=?", (tc,)):
+        raise ValueError(f"车站电报码“{tc}”不存在")
+    update_transfer_facilities([{"telecode": tc, "status": st, "note": note}], source="manual")
+    row = rows(
+        """SELECT telecode,name,city,transfer_facility_status,transfer_facility_source,
+                  transfer_facility_checked_at,transfer_facility_note
+           FROM stations WHERE telecode=?""",
+        (tc,),
+    )
+    return row[0]
+
+
+def transfer_facility_map(telecodes: list[str] | set[str]) -> dict[str, dict]:
+    tcs = list(dict.fromkeys(str(tc).strip().upper() for tc in telecodes if str(tc).strip()))
+    if not tcs:
+        return {}
+    out = {}
+    for i in range(0, len(tcs), 100):
+        chunk = tcs[i:i + 100]
+        ph = ",".join("?" * len(chunk))
+        for r in rows(
+            f"""SELECT telecode,transfer_facility_status,transfer_facility_source,
+                       transfer_facility_checked_at,transfer_facility_note
+                FROM stations WHERE telecode IN ({ph})""",
+            tuple(chunk),
+        ):
+            out[r["telecode"]] = r
+    return out
+
+
+def transfer_facility_stats() -> dict:
+    rows_ = rows(
+        """SELECT transfer_facility_status,transfer_facility_source,COUNT(*) c
+           FROM stations GROUP BY transfer_facility_status,transfer_facility_source"""
+    )
+    out = {"total": 0, "listed": 0, "not_listed": 0, "unknown": 0, "manual": 0}
+    for r in rows_:
+        n = int(r["c"])
+        out["total"] += n
+        out[r["transfer_facility_status"] or "unknown"] += n
+        if r["transfer_facility_source"] == "manual":
+            out["manual"] += n
+    return out
 
 
 def list_transfer_groups() -> list[dict]:

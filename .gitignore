@@ -8,14 +8,33 @@ __pycache__/
 build/
 dist/
 
+# 分支生成快照：只提交分支源码与构建脚本，不提交重复快照和发布包
+/branches/*/resources/
+
+# 发布归档 / 安装包
+*.zip
+*.exe
+*.msi
+*.7z
+
 # 虚拟环境
 venv/
 .venv/
 env/
+node_modules/
+
+# 密钥与本地配置
+.env
+.env.*
+!.env.example
 
 # 数据库备份 / 合并冲突排查的临时目录
 _db_backup/
 _dbcheck/
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
 
 # 本地一次性诊断/基准脚本：只在本机复现问题用，不入库
 # 内含 *_scratch（脚本输出、临时服务日志）与 _premove_backup（从仓库根搬来的原件）
@@ -28,6 +47,8 @@ _dbcheck/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.coverage
+htmlcov/
 
 # IDE / 编辑器
 .idea/

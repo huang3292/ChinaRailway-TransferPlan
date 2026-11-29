@@ -1,0 +1,40 @@
+* text=auto
+
+# 源码、配置和文档统一 LF，避免 Windows/Termux 脚本换行符问题
+*.py text eol=lf
+*.sh text eol=lf
+*.js text eol=lf
+*.html text eol=lf
+*.css text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+*.txt text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.toml text eol=lf
+*.cfg text eol=lf
+*.ini text eol=lf
+*.spec text eol=lf
+.gitignore text eol=lf
+.gitattributes text eol=lf
+
+# Windows 原生脚本使用 CRLF
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# 二进制资源不做文本合并/diff
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.pdf binary
+*.zip binary
+*.exe binary
+*.msi binary
+*.7z binary
+*.db binary
+*.db-* binary
+*.sqlite binary
+*.sqlite3 binary

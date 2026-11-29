@@ -6,6 +6,8 @@
 
 > 仅访问 12306 公开查询接口，全局限速，原始返回全部留档。请勿用于高频抢票/刷票。
 
+> **免责声明**：本工具是非官方第三方项目，与中国铁路及 12306 无隶属关系。车次、时刻、余票、票价、车站设施与换乘信息均来自公开接口或本地缓存，不保证实时、完整或准确；运行图、停站、余票、票价和换乘通道可能临时调整。换乘方案（尤其少于 20 分钟的极限换乘、异站换乘和地理估算）不构成出行保证，请以 12306 官方 App/网站及车站现场公告为准，并预留充足换乘时间。
+
 ---
 
 ## 0. 阅读分层（先选你的深度）
@@ -29,29 +31,41 @@
 
 ## 1. 技术栈与启动 [概念]
 
-- 后端：Python（FastAPI + Uvicorn，并内置基于标准库 `http.server` 的无三方依赖兜底服务端 `app/server.py`），SQLite（WAL 模式，线程局部连接；连接建好即设
-  `synchronous=NORMAL`、`temp_store=MEMORY`、`cache_size=-131072`≈128MB 页缓存、
-  `mmap_size=512MB` 只读内存映射）。写入统一走 `db.tx()`，事务内实际变更后会
+- 后端：Python 3.10+，基于标准库 `http.server` 的 `app/server.py`；SQLite（WAL 模式，线程局部连接；连接建好即设
+  `synchronous=NORMAL`、`temp_store=MEMORY`、`cache_size=-16384`≈16MB 页缓存、
+  `mmap_size=0`）。写入统一走 `db.tx()`，事务内实际变更后会
   `bump_data_version()` 让 §6.1 的内存缓存失效重建。
 - 前端：单文件原生 HTML/JS（`static/index.html`），无构建步骤。
-- 依赖：`fastapi`、`uvicorn`、`requests`、`python-multipart`（见 `requirements.txt`）；离线/精简环境也可直接用标准库运行 `app/server.py`。
+- 运行依赖：仅 `requests`（见 `requirements.txt`）；未安装时自动回退到标准库 `urllib`。时区优先使用系统 IANA 数据，缺失时固定 UTC+8。
 
 ```bash
 pip install -r requirements.txt
-python -m app.server --port 3000
-# 或直接使用 uvicorn（需端口自定义时调整 --port）：
-python -m uvicorn app.main:app --host 127.0.0.1 --port 8306
+python launcher.py --port 3000
+# 或不自动打开浏览器，直接启动服务：
+python -m app.server --host 127.0.0.1 --port 3000
 ```
 
-开发时若用 uvicorn 建议加 `--reload`，否则改后端代码需手动重启进程才会生效：
+> 不要再使用 `uvicorn app.main:app`：项目已移除 FastAPI/ASGI，`app.main.app` 是内部路由容器 `MiniApp`，不是 ASGI 应用；交给 Uvicorn 会出现 `TypeError: 'MiniApp' object is not callable`。
+
+数据库文件：源码运行是 `data/rail.db`；Windows EXE 运行时固定保存在 EXE 旁的 `data/rail.db`，首次启动自动建表。
+
+### 1.1 Windows 单文件 EXE
+
+发布产物为 `dist/12306智能中转.exe`，已内置 Python、requests 和前端资源，使用者无需安装 Python 或依赖。
+
+- 双击 EXE 自动启动本地服务并打开浏览器。
+- 默认绑定 `127.0.0.1`，从 3000–3019 自动选择空闲端口。
+- 数据保存在 EXE 旁的 `data/`，程序升级或移动时请一并保留该目录。
+- 关闭控制台窗口或按 `Ctrl+C` 停止服务。
+
+构建命令（仅构建机需要 PyInstaller，不属于运行依赖）：
 
 ```bash
-python -m uvicorn app.main:app --host 127.0.0.1 --port 8306 --reload
+python -m pip install pyinstaller
+python -m PyInstaller --clean --noconfirm rail12306.spec
 ```
 
-数据库文件：`data/rail.db`（首次启动自动建表，见 `app/db.py` 的 `SCHEMA` 与 `init_db`）。
-
-### 1.1 新库第一次要有数据：一条命令初始化
+### 1.2 新库第一次要有数据：一条命令初始化
 
 不用开前端，直接跑（细节与参数见 §4「初始化全量爬取」）：
 
@@ -63,15 +77,25 @@ python init_crawl.py             # 站名表 → 全部车站大屏 → 全部�
 目标日期缺省为北京时间**明天**（与前端各处日期口径一致）。中断后重跑同一条命令自动续爬；
 脚本只增不减，不会删除或清空任何已爬数据。
 
+### 1.3 源码与发布包同步规则
+
+- `README.md` 与 `AGENTS.md` 随源码实时更新，以这两份文档和当前源码为准。
+- Windows EXE 与 Termux ZIP 是发布快照，**不保证每次代码修改都自动重建**；未重建时必须在交付说明中明确提示“发布包滞后、功能以源码为准”。
+- 旧包缺少新功能或行为与文档不一致时，请按 §1.1 的 Windows 命令或 Termux 分支构建说明重新打包，不要用旧包判断新代码是否有问题。
+
+> **当前发布包状态：源码已更新，现有 Windows EXE / Termux ZIP 尚未重建，可能不包含最新功能；使用旧包时请以源码和本文档为准。**
+
 ---
 
 ## 2. 目录结构 [概念]
 
 ```
 app/
-  main.py            路由定义 + 参数校验 + 后台任务（jobs）调度（含无 FastAPI 兼容层）
-  server.py          标准库 ThreadedHTTPServer 入口（优先 uvicorn，无三方库时兜底启动）
+  main.py            路由定义 + 参数校验 + 后台任务（jobs）调度
+  server.py          标准库 ThreadingHTTPServer 服务入口
+  paths.py           源码/冻结运行资源路径与可写数据目录
   crawler.py         12306 抓取 + 自适应/手动限速
+  crawl_scope.py     全国/省份/城市/自定义 + 五档选站范围解析与范围指纹
   parsers.py         各接口原始返回 -> 结构化记录（字段索引与官方一致）
   importer.py        留档(raw_payloads) + 解析 + 入库（爬虫与手动导入共用）
   db.py              SQLite 连接/事务/建表/车站与城市解析/换乘组与站对规则/设置
@@ -79,13 +103,15 @@ app/
   transfer.py        换乘搜索引擎（A 大屏 / B 时刻表 / C 余票 / D 多程，含地理半径+5 层优先级异站模型）
   fare.py            本地票价估算 + 用实际票价反推费率校准
 static/
-  index.html         前端单页（换乘搜索 / 爬取数据 / 导入数据 / 数据浏览 / 显示设置 五个页签）
+  index.html         前端单页（换乘搜索 / 异站与地理 / 爬取数据 / 车站大屏 / 导入数据 / 数据浏览 / 显示设置 七个页签）
 tests/
   test_core.py       核心单元测试（解析、剪枝、缓存失效、方案 C 计价/格网/优先级/抓取质检、HTTP 路由回归）
-crawl_nationwide.py     全国全量离线爬取脚本（旧版简洁版）
-crawl_all_timetables.py  全国全量车站经由车次 + 去重全车次时刻表爬取脚本（默认明天、支持分阶段/按站筛选/已有时刻表跳过/断点重试）
+crawl_nationwide.py     全国/省市范围爬取兼容入口（转调 crawl_all_timetables，默认今天）
+crawl_all_timetables.py  全国/省市/自定义范围车站经由车次 + 去重车次时刻表爬取（默认明天、五档选站、范围指纹断点、进度/取消/重试）
 crawl_geo_coords.py      车站地理坐标与 43 城重轨站点合规批量抓取 CLI（Overpass 切片+Wikidata 补盲+多维质检，支持试跑与断点续跑）
 init_crawl.py          一键初始化（体检→复用 crawl_all_timetables 跑完全部车站大屏+全部车次时刻表→收尾核对），见 §4「初始化全量爬取」
+launcher.py            Windows/源码一键启动（自动选端口、打开浏览器）
+rail12306.spec         PyInstaller 单文件 EXE 构建配置
 package.json             dev/start 启动脚本（调用 python3 -m app.server --port 3000）
 data/rail.db         本地数据库
 samples/             示例原始返回（可用于手动导入测试）
@@ -107,18 +133,44 @@ OSM Overpass / Wikidata ──geo/crawl_geo_coords──▶ stations 经纬度 +
 
 | 表 | 含义 | 唯一键 | 来源接口 |
 |---|---|---|---|
-| `stations` | 车站站名表（电报码/拼音/城市 + 经纬度、coord_status 质检态、coord_grid、transit_zone_id、重轨距 `nearest_rail_stop_distance_m` / `rail_access_mode`、`is_major_hub`） | `telecode` | `station_name.js` + Overpass/Wikidata |
+| `stations` | 车站站名表（电报码/拼音/城市 + 经纬度、coord_status 质检态、coord_grid、transit_zone_id、重轨距 `nearest_rail_stop_distance_m` / `rail_access_mode`、`is_major_hub`、换乘设施清单状态 `transfer_facility_status/source/checked_at/note`） | `telecode` | `station_name.js` + Overpass/Wikidata + 12306 小程序车站设施清单 |
 | `rail_transit_stops` | **城市重轨站点**：全国 ~43 城地铁/轻轨/市域/单轨站点（已剔除纯有轨电车） | `(name, city, mode, lat, lon)` | Overpass 切片同步采集 |
 | `station_trains` | **车站大屏**：某站某日经由的所有车次（含到发时刻/跨天/累计里程） | `(station_telecode, station_train_code, station_train_date)` | `bigScreen/queryTrainByStation` |
+| `station_screen_coverage` | **大屏覆盖状态**：某站某日已成功抓取且非空/明确为空，空结果也留痕 | `(station_telecode, service_date)` | 大屏抓取；首次升库从已有非空大屏回填 |
 | `train_stops` | **车次时刻表**：某车次全部经停站 | `(train_no, train_date, station_no)` | `czxx/queryByTrainNo` |
 | `tickets` | **站间余票**：某 OD 某日的车次与席别余票 | `(train_no, train_date, from_telecode, to_telecode)` | `leftTicket/query` |
 | `prices` | **票价**：某车次某区间某席别价格 | `(train_no, train_date, from_station_no, to_station_no, seat_type)` | `leftTicket/queryTicketPrice` |
 | `transfer_groups` / `transfer_group_members` | **自定义换乘组**：用户手动维护的多站换乘组（上限 30 站，`full_mesh` 最小 `>=5m` / `hub_star` 放射） | `name` / `(group_id, telecode)` | UI / API |
 | `transfer_pair_overrides` | **站对强控规则**：任意两站强制连通（`allow`，可设 `custom_extra_min>=0`）或禁止换乘（`block`） | `(a_telecode, b_telecode)`（有序去重） | UI / API |
-| `raw_payloads` | 原始返回留档（api_type/params/source/fetched_at/payload） | 自增 id | 所有 |
+| `raw_payloads` | 原始返回留档（api_type/params/source/fetched_at/payload + http_status/response_headers/error） | 自增 id | 所有；非 JSON 与最终 HTTP/网络失败以 `http_error` 留档 |
 | `settings` | 键值设置（如限速模式、`transit_city_overrides` 等） | `key` | — |
 
+### 3.1 数据更新逻辑速查
+
+- **原始留档优先**：所有联网响应先写 `raw_payloads`，再解析入业务表；`api_type/params/source/fetched_at` 可追溯，并记录 `http_status/response_headers/error`。非 JSON 页面、HTTP 200 但业务失败的 JSON，以及三次重试后的最终 HTTP/网络失败都以 `api_type='http_error'` 留档，区分风控/维护页与正常空结果；`leftTicket/init` 成功 HTML 也单独留档。
+- **站名表**：`stations` 按 `telecode` upsert，只更新站名/拼音/简称/城市；坐标、重轨邻近、换乘设施由专门维护流程更新。
+- **车站大屏**：`station_trains` 按 `(station_telecode, station_train_code, station_train_date)` **先删后插**；`data:[]` 或官方明确返回“无数据/暂无/不存在”都按权威空结果删除旧记录，并 upsert `station_screen_coverage.status='empty'`。搜索引擎会拒绝在该空站日平移旧时刻表，避免“已确认无车却显示鬼车”。
+- **车次时刻表**：`train_stops` 按 `(train_no, train_date, station_no)` 整份替换；空时刻表不清旧数据，只有非空完整结果才覆盖。
+- **余票/票价**：`tickets`、`prices` 按各自唯一键 upsert，保留最新；余票内嵌票价同步写入 `prices`，`station_no` 统一两位补齐，价格唯一键空值用 `""`。
+- **地理与换乘规则**：重轨站 `INSERT IGNORE`；坐标/设施/换乘组/站对/城市名录均走 `db.tx()`，换乘组成员与站日数据一样先删后插；删换乘组级联删成员。
+- **设置与缓存清理**：`settings` 按 key upsert；`DELETE /api/cache` 必须显式给 `before_date`，按日期删大屏/大屏覆盖状态/时刻表/余票/票价，可选删原始留档；无日期清库时同步清空覆盖状态，避免旧空站标记压制新导入数据。
+- **缓存失效**：只看 `db.data_version()` = `(DB_PATH, 进程内写入代数, rail.db 的 mtime_ns/size, 非空 -wal 的 mtime_ns/size)`；写事务实际变更和 `init_db()` 都会递增代数，外部正常写库也会因文件签名变化自动重建。
+- **运行图字段**：大屏接口已直接返回 `running_fig`，当前存入 `station_trains.running_fig`。格式为 `起始日#开行位掩码#周期天数#截止日`，`parsers.running_fig_allows()` 按**实际始发日**判断周期内是否开行；大屏、时刻表与多程 BFS 引擎都使用该校验，**无需为它额外请求**。同一车次存在多期历史运行图时，按目标始发日选择最近一期；同期存在多图时按最新生效起始日选择，旧图不能污染新图。若某站某日已抓到大屏空结果，则以 `station_screen_coverage` 作为权威证据；不开行车次仍保留在直达/换乘结果中，但标记 `service_check='not_running'`，排序靠后且不自动查询余票/价格。
+- **`train_list.js` 已淘汰为当前日历来源**：2026-11-29 实测该官方静态文件仍只有 2022-08-17 至 2022-09-01 的 16 个日期，不能用于判断当前某日是否开行；项目不把它接入搜索或每日计划表。
+
 > **旧库迁移顺序不变量（`db.init_db`）**：`SCHEMA` 字符串内**不可包含**依赖新增列（如 `coord_status`、`coord_grid`、`transit_zone_id`）的 `CREATE INDEX`；旧版 `rail.db` 升库时必须先在 `init_db()` 跑完 `ALTER TABLE stations ADD COLUMN ...` 迁移并填好默认值后，再创建 `idx_stations_coords` / `idx_stations_grid` / `idx_stations_zone`，否则旧库首次启动即因列不存在报错（见 §12 第 18 条）。
+
+### 3.2 原始响应覆盖边界
+
+业务表**不是接口字段的全量镜像**。正常业务 JSON 的原字段保留在 `raw_payloads.payload`，结构化表只保存搜索与展示需要的字段；HTTP 状态、响应头和失败原因另存元数据列。当前明确未读取/未入库的代表字段：
+
+- 站名表：`p0/p5/p6/p8+`。
+- 车站大屏：站台、铁路局/公司、速度、服务类型、车型细分、调度/显示字段、更新时间及顶层元数据。
+- 时刻表：国家/境外标记、服务类型、车型、始发终到名及顶层元数据。
+- 余票：多个未映射索引、`train_status` 等状态字段、顶层 `map/flag/level`，空席别值。
+- 票价：`OT`、未知席别键、顶层元数据。
+
+复兴号/智能动车等标签由原始标志运行时派生，不单独建列；内嵌票价只保存价格，不保存数量。需要审计完整响应时以 `raw_payloads` 为准，不要把业务表空列解释为接口未返回。
 
 ### 两个极易混淆的标识（二次修改务必注意）
 
@@ -150,15 +202,18 @@ OSM Overpass / Wikidata ──geo/crawl_geo_coords──▶ stations 经纬度 +
 | 方法 | URL | 入参 | 入库类型 |
 |---|---|---|---|
 | `crawl_stations` | `kyfw/otn/resources/js/framework/station_name.js` | — | `stations` |
-| `crawl_station_trains` | `mobile/wxxcx/wechat/bigScreen/queryTrainByStation` | `train_start_date`(YYYYMMDD), `train_station_code` | `station_screen` |
+| `crawl_station_trains` | `mobile/wxxcx/wechat/bigScreen/queryTrainByStation` | `train_start_date`(YYYYMMDD), `train_station_code` | `station_screen`（含 `running_fig`） |
 | `crawl_timetable` | `kyfw/otn/czxx/queryByTrainNo` | `train_no`, `from/to_station_telecode`, `depart_date` | `train_stops` |
+| `crawl_timetable` 失败回退 | `mobile/wxxcx/wechat/ticketInfo/getStopStation` | `train_no`, `train_date`, `f_station_telcode` | `train_stops` |
+| `ensure_init` | `kyfw/otn/leftTicket/init` | — | 仅解析动态余票 URL |
 | `crawl_tickets` | `kyfw/otn/{leftTicketUrl}` | `leftTicketDTO.train_date/from_station/to_station`, `purpose_codes=ADULT` | `left_ticket` |
 | `crawl_price` | `kyfw/otn/leftTicket/queryTicketPrice` | `train_no`, `from/to_station_no`, `seat_types`, `train_date` | `price` |
+| `crawl_transfer_facilities` | `mobile/.../stationEquipment/getStationEquipmentInfoList` | `stationTelecode`（逗号分隔，每批≤100）, `reqType=json` | `stations.transfer_facility_*` + `station_facilities` 留档 |
 
 - `ensure_init()`：先访问 `leftTicket/init` 解析出动态 `CLeftTicketUrl`；余票查询若返回
   `status:false + c_url` 会自动切换到新 URL 重试。
-- `crawl_timetable` 网页接口失败时退回小程序 `getStopStation` 接口。
-- 每个方法抓取后调用 `importer.ingest(..., source="crawl")`，原始返回全部留档。
+- 每个方法抓取后原始返回全部留档；业务数据解析走 `importer.ingest(..., source="crawl", http_meta=...)`，设施清单走 `db.archive_raw()` + 批量 UPDATE。成功响应记录状态码与响应头；非 JSON、业务失败 JSON 和最终 HTTP/网络失败走 `http_error` 留档。
+- **不可用的旧运行图总表**：`kyfw/otn/resources/js/query/train_list.js?scriptVersion=1.0` 仍约 15.2MB，但 2026-11-29 实测只有 2022-08-17 至 2022-09-01 的 16 个日期。它不能表达当前每日开行，项目不下载、不入库、不参与搜索；当前开行判断以车站大屏 `running_fig` 的完整周期为准。
 
 ### 限速（自适应 / 手动）
 
@@ -188,12 +243,11 @@ OSM Overpass / Wikidata ──geo/crawl_geo_coords──▶ stations 经纬度 +
 - **安全默认**：`skip_db_screens=True` 且不传 `force` —— 当日已有大屏的站跳过、库内已有
   时刻表的车次跳过，重复执行只增不减。确需推倒重爬请显式用
   `python crawl_all_timetables.py --force`（会重发全量请求，脚本不提供这个开关）。
-- **想先小规模试跑**：本脚本固定全国全量；只爬某几个站/某个城市请用
-  `python crawl_all_timetables.py --stations 厦门 --date 2026-11-23`（或 `--limit 20`）。
-  两者共用同一份断点文件，所以试跑成功的站在正式初始化时不会重复爬。
-- **断点**：`data/crawl_all_timetables_state.json`，按 `date` 分组，日期一变旧断点自动作废。
-  Ctrl+C / 断电 / 进程被杀后重跑**同一条命令**即续爬；`--state PATH` 可给并行任务各配一份断点，
-  互不干扰。
+- **想先小规模试跑**：只爬某几个站/某个城市请用
+  `python crawl_all_timetables.py --scope city --city 厦门 --date 2026-11-23`（或 `--limit 20`）。
+- **断点**：全国全量仍使用 `data/crawl_all_timetables_state.json`；省市/自定义范围使用
+  `data/crawl_all_timetables_<范围指纹>.json`，不同范围不会误跳已完成项。断点同时记录 `date + scope_key`，
+  日期或范围变化自动作废；Ctrl+C / 断电 / 进程被杀后重跑**同一条命令**即续爬，`--state PATH` 可显式指定文件。
 - **"无记录站"不等于失败**：小站当日确实可能一趟图定车都不停，接口返回的
   `无数据/暂无/不存在` 按成功计入断点（关键词与 §12 第 12 条同一套）。收尾只看断点里
   记账的 `failed_stations/failed_trains` 和仍缺的时刻表来判定完成与否。
@@ -206,6 +260,32 @@ OSM Overpass / Wikidata ──geo/crawl_geo_coords──▶ stations 经纬度 +
   `2` 站名表为空，本次实际什么都没爬。
 - 只爬车站大屏与车次时刻表，**不碰余票与票价**（那两类按 §8 的接口即时查询），
   与"联网只按需抓取公开接口"的产品口径一致。
+
+### 省市范围爬取（CLI + 网页）
+
+CLI 与网页共用 `app/crawl_scope.py` 的范围解析，支持 `全国 / 省份 / 城市 / 自定义` 四种范围，并在范围内沿用查询余票的五档选站：`single / name / string / mixed / all`。范围=省份或城市且查询词为空时，`all` 表示该范围全部车站。
+
+```bash
+# 福建全省
+python crawl_all_timetables.py --scope province --province 福建 --date 2026-11-30
+
+# 厦门全市
+python crawl_all_timetables.py --scope city --city 厦门 --station-mode all --date 2026-11-30
+
+# 福建省内只抓城市名站
+python crawl_all_timetables.py --scope province --province 福建 --station-mode name --stations 厦门 --date 2026-11-30
+
+# 自定义混合多选
+python crawl_all_timetables.py --scope custom --station-mode mixed --stations "厦门,福州" --date 2026-11-30
+
+# 旧入口同样支持新参数；不传日期时保持旧行为（今天）
+python crawl_nationwide.py --scope province --province 福建
+```
+
+- 网页「爬取数据 → 省市范围全量爬取」可选择范围、省份、城市、五档选站、日期和阶段，先预览车站数与请求量，再启动后台任务；支持进度、ETA、停止、失败重试和强制重爬。
+- 请求量 = 所选车站数 + 这些站大屏发现的去重车次数；仅站名表阶段为 1 次，已有时刻表会跳过。
+- 除“仅更新站名表”阶段外，单任务最多 1000 站；自定义范围必须提供查询词或电报码，空条件不会回落全国。省份推断使用 `china_geo.infer_station_province()`，城市范围优先复用 `city_all_stations()`。
+- 断点按范围指纹隔离，范围指纹由 `scope/province/city/station_mode/query/telecodes` 生成；切换范围不会复用错误断点。
 
 ### 车站地理坐标与重轨站点合规抓取（`app/geo.py` + `crawl_geo_coords.py`）
 
@@ -221,6 +301,7 @@ python3 crawl_geo_coords.py --audit-only        # 仅离线运行多维质检与
   1. **Overpass 12 区域切片**（`CHINA_OVERPASS_TILES`）：按中国大陆 12 块 BBox 串行拉取 `railway~station|halt`（默认请求间隔 `3.5s`，支持备用端点切换与 `--delay` 调整），同一次响应**同步采集国铁车站与交通运输部 2025 口径约 43 个核心城市重轨站点**（地铁/轻轨/市域铁路/单轨写入 `rail_transit_stops`，**显式剔除纯有轨电车城市**如红河、文山、嘉兴市区等，避免低频电车误触发重轨减时）。
   2. **Wikidata SPARQL 一次性补漏**：针对仍无坐标的国铁站，单次 SPARQL 查询境内车站（`wd:Q55488` + `wdt:P17 wd:Q148` + `wdt:P625`）批量补盲。
 - **Nominatim 合规硬约束**：**严禁**在任何批量抓取流中调用 Nominatim（触发 OSM 1 req/s 使用政策封禁）；`POST /api/geo/nominatim/{telecode}` 仅开放给 UI「疑似/缺坐标站维护」表格的单站人工点查，内置强制 `≥1.5s` 全局冷却锁（`NOMINATIM_COOLDOWN_SEC=1.5`）。
+- **车站换乘设施清单（12306 官方小程序）**：`getStationEquipmentInfoList` 的 `code=4 / title=中转换乘` 表示官方设施清单是否列出该服务。接口实测支持一次传入最多 100 个电报码，全国约 3400 站全量同步约 35 次请求；结果写入 `stations.transfer_facility_*` 并留档 `raw_payloads(api_type=station_facilities)`，后续搜索只读缓存、不额外联网。状态采用 `listed / not_listed / unknown`，**未列出不等于物理上不可换乘**；人工覆盖优先，强制刷新保留人工 `listed/not_listed`。该字段只用于提示，不参与剪枝、建边或自动放行。
 - **断点与人工保护**：断点落 `data/crawl_geo_coords_state.json`（记录已完成切片、`wikidata_done`、流量统计），`--reset`/`--force` 可重置；`coord_status='verified'` 的人工校准站永久受保护，不会被批量流覆盖。
 - **多维坐标质检（`audit_station_coords`）**：入库后自动跑三道校验并标出 `coord_status='suspect'`（搜前自动隔离，仅展示于维护队列）：
   1. 中国边界盒检验（`CHINA_BBOX`）；
@@ -241,7 +322,7 @@ python3 crawl_geo_coords.py --audit-only        # 仅离线运行多维质检与
   `train_no` 取自 `ctx`（抓取时注入），电报码缺失时用站名表回填。
 - `parse_station_screen`：解析大屏字段，含 `distance`（累计里程）、`running_time`（始发至本站历时）、
   `arrive_day_diff`/`start_day_diff`（相对始发日跨天偏移）、`start_start_time`/`end_arrive_time`（始发发车/终到到达时刻）——这些是引擎 A 推导始发终到与里程的关键。
-- `running_fig_allows(fig, target_date)`：解析运行图区段（`起始#周期#步长#截止`）校验某日是否开行。
+- `running_fig_allows(fig, service_date)`：解析 `起始日#开行位掩码#周期天数#截止日`，按位运算判断**始发日**是否开行；支持每日、隔日、周内指定多日等周期。长途车在中间站的查询日期可能比始发日晚一天，不能直接拿查询日校验。
 - 席别中文名统一在 `SEAT_NAMES`。
 
 > 12306 改版时优先改这里：字段索引 `LT`/`SEAT_FIELDS`、价格键 `PRICE_KEYS`、`_find_stop_list`。
@@ -250,7 +331,7 @@ python3 crawl_geo_coords.py --audit-only        # 仅离线运行多维质检与
 
 ## 6. 换乘搜索引擎（`app/transfer.py`，核心）[内核]
 
-入口 `search(from_q, to_q, date, min_wait=30, max_wait=360, limit=0, max_legs=2, expand_city=True, cross_extra=60, frontier_k=None, prune_level="balanced", max_total_min=None, detour_ratio=None, prune_dominated=None, allow_cross_station=True, hub_only=False, hub_stations="", allow_prefixes="", exclude_prefixes="", include_stations="", exclude_stations="", include_stations_mode="or", city_mode=None, from_city_mode=None, to_city_mode=None, cross_radius_km=20.0, cross_time_mode="smart", transit_discount_on=True, transit_discount_min=15, transit_proximity_m=1500, active_group_ids=None, fallback_ungeocoded=False, progress_cb=None, cancel_event=None, sub_cb=None)`；独立后置过滤器 `filter_plans(...)`。
+入口 `search(from_q, to_q, date, min_wait=5, max_wait=600, limit=0, max_legs=2, expand_city=True, cross_extra=60, frontier_k=None, prune_level="balanced", max_total_min=None, detour_ratio=None, prune_dominated=None, allow_cross_station=True, hub_only=False, hub_stations="", allow_prefixes="", exclude_prefixes="", include_stations="", exclude_stations="", include_stations_mode="or", city_mode=None, from_city_mode=None, to_city_mode=None, cross_radius_km=20.0, cross_time_mode="smart", transit_discount_on=True, transit_discount_min=15, transit_proximity_m=1500, active_group_ids=None, fallback_ungeocoded=False, progress_cb=None, cancel_event=None, sub_cb=None)`；独立后置过滤器 `filter_plans(...)`。
 
 ### 6.1 准备
 
@@ -295,11 +376,11 @@ python3 crawl_geo_coords.py --audit-only        # 仅离线运行多维质检与
 ### 6.2 四个引擎（结果合并去重）
 
 - **A 车站大屏 `_search_screen`**：`_load_screen` 把大屏按 `(train_no, 开行日)` 聚合成"开行实例"，
-  每站观测含到/发时刻（优先按 `start_train_date + arrive_day_diff / start_day_diff` 计算绝对分钟，缺 `day_diff` 时仅对 `>12h` 倒挂回退跨天，并按 `running_time`+`end_arrive_time` 推导始发/终到时刻）。**真实开行日期优先**；无当日数据时取最近班次按"每日开行假设"平移到查询日（`shift`，`date_assumed=True`）。
-- **B 车次时刻表 `_search_timetable`**：`_load_trains` 读 `train_stops`，先记录 `arr_day` 再判断是否过午夜翻日计算 `dep`，统一为相对始发的分钟数（解决跨零点停站如 `23:55` 到、`00:05` 发同日错位）。全程按"每日开行假设"推算日期（`date_assumed=True`）。
+  每站观测含到/发时刻（优先按 `start_train_date + arrive_day_diff / start_day_diff` 计算绝对分钟，缺 `day_diff` 时仅对 `>12h` 倒挂回退跨天，并按 `running_time`+`end_arrive_time` 推导始发/终到时刻）。**真实开行日期优先**；无当日数据时取最近班次平移到查询日（`shift`，`date_assumed=True`），按平移后的实际始发日校验 `running_fig` 完整周期；不开行车次保留显示并标记 `not_running`，不自动查票/查价。
+- **B 车次时刻表 `_search_timetable`**：`_load_trains` 读 `train_stops`，先记录 `arr_day` 再判断是否过午夜翻日计算 `dep`，统一为相对始发的分钟数（解决跨零点停站如 `23:55` 到、`00:05` 发同日错位）。推算日期时同样按实际始发日校验 `running_fig`；保留上车站自身的完整跨天数，支持 D+2/D+3 长途车；不开行车次保留并标记 `not_running`（`date_assumed=True`）。
 - **C 站间余票**：仅有余票数据、A/B 未覆盖的直达，按精确日期补充（`search` 末段）；耗时优先用 `_colon_dur(r["duration"])` 解析 `HH:MM`（兼容超过 24h 的长途直达）。
 - **D 多程换乘 `_search_multi`**（`max_legs>=3` 时启用）：`_load_services` 把大屏+时刻表统一成
-  "车次服务"，BFS 逐层扩展。四档预设 `PRUNE_PRESETS` 对 A/B/D 都在用，但**每个开关的实际作用域不同**
+  "车次服务"，BFS 逐层扩展；每一程同样按实际始发日校验 `running_fig` 与空大屏站日，不开行段保留并标记 `not_running`。四档预设 `PRUNE_PRESETS` 对 A/B/D 都在用，但**每个开关的实际作用域不同**
   （详见 §6.7）：
   - `unbounded`（无限制，仅防死循环）：`frontier_k=0 / max_total_min=0 / detour_ratio=0 / prune_dominated=False`；
   - `relaxed`（高度宽松）：`frontier_k=16 / max_total_min=5760(96h) / detour_ratio=0 / prune_dominated=False`；
@@ -307,6 +388,7 @@ python3 crawl_geo_coords.py --audit-only        # 仅离线运行多维质检与
   - `strict`（严格精简）：`frontier_k=4 / max_total_min=2160(36h) / detour_ratio=2.0 / prune_dominated=True`。
   另有 `DETOUR_FLOOR_MIN=480`（8 小时保底上限，防短途高铁误杀普速与低价中转）与 `SAFE_WAIT_MIN=30`（安全缓冲支配保护）；`frontier_k>0` 时每站每层保留"最快到达 + 最低费用"双路 top-`frontier_k`（未开启支配剪枝时走"入桶即截断"的有界桶压内存峰值）。非末程与末程统一按 `not is_last` / `is_last` 做过终点折返（`loopback`）、城市绕回、同城空转（如 `北京→北京南` 再换乘）与 `dur<=0` 防护校验，同时允许同车多个目的站展开。
 - 当 `max_legs=1` 时，`need_transfers=False` 跳过所有 2 程与多程扩展，仅返回直达方案（`transfers=[]`）。
+- 每个行程段返回 `service_check`：`ticket`（有当日余票实测）、`screen_exact`（当日大屏精确记录）、`running_fig`（按运行图周期推算）、`not_running`（运行图或当日大屏确认不开行）或 `unknown`（缺运行图、仅按历史时刻表推算）。`not_running` 方案仍展示，但前端与后端都跳过其余票/价格实时查询，并在排序、Top-K 与支配剪枝中靠后；若该程已有当日真实余票，则以余票为准，不再标记不开行。
 
 ### 6.3 换乘约束、方案 C 异站建边、搜前枢纽收窄与后置过滤
 
@@ -324,7 +406,7 @@ python3 crawl_geo_coords.py --audit-only        # 仅离线运行多维质检与
 - **多程下界可容许性与同城跨站反剪枝**：
   - 引擎 A/B/D 的异站边统一由 `geo.cross_candidates(geo_index, cfg)` 在搜索前物化；引擎 D 反向最短可达时间 `rev_dist`（剪枝下界）通过 `min_possible_cross_extra(geo_index, cfg)` 动态取同站 `0` 与活跃异站边最小额外加时（若存在 `0m` 自定义站对，下界精确降为 `0` 而不致漏解）。
   - 经过 `A → B`（如 `昆山南(苏州) → 安亭北(上海)`）异站换乘抵达 `B` 城后，允许在 `B` 站上车继续走完 `B` 城路线——多程状态剔除「抵达城市」标签避免后续合法同市延伸被误判 `city_loop`（见 §12 第 15 条）。
-- 换乘等待 `wait` 须满足 `min_wait <= wait <= max_wait`；`eff_min = min_wait + effective_extra`。跨天：`n = ceil((到达 + eff_min - 第二程发车) / 1440)` 自动取下一班。
+- 换乘等待 `wait` 须满足 `min_wait <= wait <= max_wait`；默认 `min_wait=5`、`max_wait=600`。`eff_min = min_wait + effective_extra`。跨天：`n = ceil((到达 + eff_min - 第二程发车) / 1440)` 自动取下一班。实际等待 `<20m` 时，同站方案若官方设施清单 `listed` 显示「极短换乘·谨慎」，`not_listed/unknown` 显示「极限换乘·不推荐」；异站方案不适用同站设施标注。设施状态仅提示，不改变搜索结果。
 - **防死循环与无意义分支硬剪枝**：重复车次（`repeat_train`）、重访出发/已乘车站及过终点后再绕回已乘车站的**过头折返**（`loopback`）、绕回已离开城市（`city_loop`）、刚上车未出城即在同城下一站换乘的**同城内耗空转**（`city_loop` / 首程 `loopback`）、已到目的站后再继续换乘（`passed_dest`）、以及 `dur <= 0` 脏停站边。
 - **指定枢纽站搜前收窄（`hub_only` / `hub_stations`）**：独立开关，开启后在图搜索阶段（引擎 A/B/D）仅允许经 `MAJOR_HUBS`（31 个直辖市/省会/首府 + 23 个重要干线铁路枢纽，共 54 处）或用户增删后的 `hub_stations` 换乘，拦截数计入 `prune_stats["hub_filter"]`。
 - **车次头与换乘站精确后置过滤（`filter_plans()`）**：`allow_prefixes`/`exclude_prefixes` 按车次头过滤；`include_stations`/`exclude_stations` 通过 `_match_station_tokens` 精确匹配**电报码、完整站名（含可选单后缀`站`）或所属城市名**（不做子串扩散，例如排除「北京南」不扩散到全北京，「南平市」不匹配同城「延平」），多个 `include_stations` 支持 `or`/`and`。该过滤已与图搜索解耦：前端在返回结果后即时本地执行，修改无需重搜；`search()` 响应附带 `station_cities` 与 `city_suffix_stations` 供前端精准复用。
@@ -491,16 +573,17 @@ python3 crawl_geo_coords.py --audit-only        # 仅离线运行多维质检与
 
 1. 入参 `legs[]`（train_no/date/from_telecode/to_telecode/from_name/to_name），按
    `_leg_ident` 去重，生成 `key = "train_no|from|to|date"`（与前端 `legKey()` 完全一致）。
-2. 对每个唯一 OD+日期：**日期 >= 今天**才实时 `crawl_tickets`（过去日期只用缓存）。
-3. 从入库 tickets 取余票；station_no 优先用 tickets 的 `from/to_station_no`，缺失用 `sno` 回填。
+2. `service_check='not_running'` 的行程段直接跳过；若请求中全部行程段均不开行则返回 HTTP 400，不创建查询任务。
+3. 对每个唯一 OD+日期：**日期 >= 今天**才实时 `crawl_tickets`（过去日期只用缓存）。
+4. 从入库 tickets 取余票；station_no 优先用 tickets 的 `from/to_station_no`，缺失用 `sno` 回填。
    匹配先用 `train_no` 精确；miss 时按「车次数字部分 + 同区间 + 同日期」兜底（`find_tk`）。
    WHY：2026-11-25 乘车日起国铁把普速车次头改为 V 等（K1068→V1068），`train_no` 同步变，
    旧头方案查不到实时余票；数字部分改头中不变，同数字多行按"最后爬取为准"取 id 最大行。
    兜底命中且车次名不同时会输出 `live_train`（票价/`crawl_price` 也改用实时 `train_no` 对齐）。
-4. 票价：已有缓存跳过，否则 `crawl_price`（同样仅未来日期）。
-5. 输出 `result[key] = {seats, can_web_buy, prices:[{seat,price}], live_train?}`；无余票或失败则 `error`。
+5. 票价：已有缓存跳过，否则 `crawl_price`（同样仅未来日期）。
+6. 输出 `result[key] = {seats, can_web_buy, prices:[{seat,price}], live_train?}`；无余票或失败则 `error`。
 
-> 前端 `autoQuery()` 取**当前页**（`sortPlans(filterPlans(...)).slice((page-1)*size, page*size).filter(!departed)`）的行程段，POST 后轮询，`applyTickets()` 按 key 回填。切换排序/筛选/翻页会 `refreshAutoQuery()` 防抖 900ms 重查。
+> 前端 `autoQuery()` 取**当前页**（`sortPlans(filterPlans(...)).slice((page-1)*size, page*size).filter(!departed)`）的行程段，过滤 `service_check='not_running'` 后 POST 轮询，`applyTickets()` 按 key 回填。切换排序/筛选/翻页会 `refreshAutoQuery()` 防抖 900ms 重查。
 
 ---
 
@@ -536,7 +619,11 @@ python3 crawl_geo_coords.py --audit-only        # 仅离线运行多维质检与
 | `POST /api/import` | 手动导入原始文本（可指定 api_type 与 ctx） |
 | `POST /api/import/file` | 上传文件导入 |
 | `POST /api/crawl/stations` | 抓站名表 |
-| `POST /api/crawl/station_trains` | 抓车站大屏 `{station,date}` |
+| `POST /api/crawl/station_trains` | 抓单站大屏 `{station,date}` |
+| `POST /api/crawl/station_trains/batch` | 串行刷新最多 50 站大屏 `{telecodes:[...],date}` → job，支持进度/取消 |
+| `GET /api/crawl/scope/meta?province=` | 省市爬取范围元数据（省份/城市及车站数） |
+| `POST /api/crawl/scope/preview` | 预览全国/省份/城市/自定义 + 五档选站的车站数、范围指纹与请求量 |
+| `POST /api/crawl/scope/start` | 启动省市范围全量爬取后台任务 → job，支持进度/ETA/取消/重试 |
 | `POST /api/crawl/timetable` | 抓车次时刻表 `{train_no,date?,from?,to?}` |
 | `POST /api/crawl/tickets` | 抓站间余票 `{from_station,to_station,date,with_prices?}` |
 | `POST /api/crawl/price` | 抓单票价 `{train_no,from_station_no,to_station_no,seat_types,date}` |
@@ -544,7 +631,8 @@ python3 crawl_geo_coords.py --audit-only        # 仅离线运行多维质检与
 | `GET /api/jobs/{id}` | 任务进度（含子进度 `sub_done`/`sub_total` 与分支树快照 `tree_snapshot`） |
 | `POST /api/jobs/{id}/prune_tree` | 对运行中或暂停的 `>=3` 程任务实时下发人工剪枝/恢复/继续指令（`prune_cities`/`prune_stations`/`prune_paths`/`action`） |
 | `POST /api/jobs/{id}/cancel` | 中断运行中的后台任务 |
-| `GET /api/station_trains?station=&date=` | 浏览大屏车次 |
+| `GET /api/station_trains?station=&date=` | 浏览单站大屏车次 |
+| `GET /api/station_trains/batch?telecodes=A,B&date=` | 一次读取最多 50 站某日大屏，按站分组并附 `fetched_at` |
 | `GET /api/timetable?train_no=` | 时刻表（含大屏退回） |
 | `GET /api/trains?q=&limit=` | 按车次号搜时刻表 |
 | `GET /api/tickets?from_station=&to_station=&date=` | 浏览余票（批量附带匹配实测票价 `prices`/`price_date`/`price_stale`） |
@@ -559,6 +647,8 @@ python3 crawl_geo_coords.py --audit-only        # 仅离线运行多维质检与
 | `POST /api/geo/nominatim/{telecode}` | **仅 UI 单站人工点查** Nominatim（带 `≥1.5s` 强制冷却锁，返回候选供确认） |
 | `POST /api/geo/audit` | 立即重算全部站重轨邻近度并运行多维坐标质检 |
 | `POST /api/geo/crawl/start` | 后台启动 Overpass/Wikidata 批量地理采集 → job（支持 `trial_tiles`/`force`/`reset_checkpoint`） |
+| `POST /api/geo/transfer_facilities/start` | 后台同步官方换乘设施清单 → job（每批 100 站，默认只查未知站；`force=true` 保留人工覆盖） |
+| `POST /api/geo/transfer_facility/{telecode}` | 人工覆盖单站换乘设施状态 `listed / not_listed / unknown` |
 | `GET/POST /api/transfer_groups` | 查询/新建或更新自定义换乘组（上限 30 站，`full_mesh` 最小 `>=5m` / `hub_star`） |
 | `DELETE /api/transfer_groups/{group_id}` | 删除自定义换乘组 |
 | `GET/POST /api/transfer_pairs` | 查询/保存任意两站强制连通（`allow`）或禁止（`block`）规则 |
@@ -571,7 +661,7 @@ python3 crawl_geo_coords.py --audit-only        # 仅离线运行多维质检与
 
 ## 11. 前端逻辑（`static/index.html`）[概念]
 
-六个页签：换乘搜索 / 异站与地理 / 爬取数据 / 导入数据 / 数据浏览 / 显示设置。核心 JS：
+七个页签：换乘搜索 / 异站与地理 / 爬取数据 / 车站大屏 / 导入数据 / 数据浏览 / 显示设置。核心 JS：
 
 - 搜索：`#s-go` → `deriveSearchConfig(raw)` + `validateSearchConfig(derived)` 校验活跃可见字段 → （在线模式先 `runRouteImport`）→ `POST /api/transfers/start` + 轮询 `/api/jobs/{id}` → 记录 `_serverFingerprint`/`_directBaseFingerprint`/`_rulesVersion` → 给方案打 `_k/_type` → `render()`；任务运行中实时展示 `已用` 与阶段 `预计剩余`（`sub_eta_sec`/`eta_sec`），结束后固定展示 `实际用时`（同时写入搜索结果顶栏）。
 - **单一真源配置与条件门控（`deriveSearchConfig` + `transferSearch:v2`）**：
@@ -596,10 +686,12 @@ python3 crawl_geo_coords.py --audit-only        # 仅离线运行多维质检与
 - `autoQuery()`：`sortPlans(filterPlans(...)).slice((page-1)*size, page*size).filter(!departed)` → flatMap 腿 →
   `POST /api/plan_tickets` → `pollPlanJob` → `applyTickets` 按 key 回填真实价/余票。
 - `refreshAutoQuery()`：排序/筛选/翻页变化后防抖 900ms 重查（仅勾选"自动查询票价/余票"时）。
+- **卧铺铺位展示**：硬卧显示上铺/中铺/下铺，软卧显示上铺/下铺。12306 公开余票与票价接口只提供 `yw/rw` 席别总余票和总价，未提供逐铺位实时数量/价格，因此铺位行明确显示“接口未提供”，不按固定差价推算、不复制席别总价冒充铺位价。
 - 时刻表与票价展开：`toggleTT`/`renderTT`/`ttTable`（升级为纵向圆点时间线 `●──○──●`，自动淡化上/下车之外经停站）与 `togglePriceRow`/`priceDrawerHtml`（见 §9）。
 - **异站与地理独立工作台（`#tab-geo`）与爬取页（`#tab-crawl`）**：
-  - `#tab-geo` 集中承载 4 个规则与地理管理卡片——`#geo-card`（覆盖率统计、Overpass/Wikidata 抓包与试跑、`suspect/missing` 人工维护 + Nominatim 单站校准）、`#groups-card`（自定义换乘组，成员支持站名自动补全 `#grp-member-add`）、`#pairs-card`（站对允许/禁止及独立草稿态预览 `#pr-pv-radius`/`#pr-pv-mode` + 一键同步回搜索条件 `#pr-pv-sync`）、`#transit-card`（~43 城重轨名单维护）；每次变更规则自动递增 `transferRulesVersion:v1` 并联动搜索页待重算提示。
-  - `#tab-crawl` 聚焦大屏/时刻表/余票爬取任务调度与进度监控，以及 `crawlTT`/`showTimetable`、`renderTickets`/`drawTicketsTable`。
+  - `#tab-geo` 集中承载 4 个规则与地理管理卡片——`#geo-card`（覆盖率统计、Overpass/Wikidata 抓包与试跑、`suspect/missing` 人工维护 + Nominatim 单站校准、官方换乘设施批量同步与人工覆盖）、`#groups-card`（自定义换乘组，成员采用与出发/到达地相同的五档选站 `#grp-member-mode`，支持城市批量展开和鼠标点选标签，不再要求手打逗号）、`#pairs-card`（站对允许/禁止及独立草稿态预览 `#pr-pv-radius`/`#pr-pv-mode` + 一键同步回搜索条件 `#pr-pv-sync`）、`#transit-card`（~43 城重轨名单维护）；每次变更规则自动递增 `transferRulesVersion:v1` 并联动搜索页待重算提示。异站、地理、换乘组与站对规则均标注为实验性功能；换乘设施状态只影响提示，不影响搜索。
+  - `#tab-crawl` 聚焦大屏/时刻表/余票抓取任务调度与进度监控，以及 `crawlTT`/`showTimetable`、`renderTickets`/`drawTicketsTable`；新增「省市范围全量爬取」卡片，支持全国/省份/城市/自定义、五档选站、范围预览、请求量估算、后台进度/ETA/取消，断点按范围指纹隔离。
+  - `#tab-screen` 是独立车站大屏页：复用五档选站，按日期批量查看本地记录或串行刷新最多 50 站；展示车次、始发终到、到发时刻、站序、运行图周期、采集时间与时刻表入口。刷新使用后台 job，可停止并显示 ETA；新数据按站日先删后插，覆盖旧记录。
 
 > 改前端排序/筛选/配置派生逻辑都在 `index.html` 的 `deriveSearchConfig/validateSearchConfig/priceKey/sortPlans/filterPlans/autoQuery` 几处；摘要条、待重算提示与账本渲染在 `syncSearchDrawerUI/updateStaleBanner/transferLedgerHtml`。
 
@@ -610,6 +702,9 @@ python3 crawl_geo_coords.py --audit-only        # 仅离线运行多维质检与
 | 想改什么 | 去哪改 |
 |---|---|
 | 12306 字段/接口改版 | `parsers.py`（`LT`/`SEAT_FIELDS`/`PRICE_KEYS`/`_find_stop_list`）、`crawler.py`（URL/参数） |
+| 运行图周期 / 停运误显示 | `parsers.running_fig_allows`、`transfer._fig_valid`、`_search_timetable`/`_search_multi` 的 `fig_by_no/fig_by_code` 与 `station_screen_coverage`；按始发日判断，不开行保留显示 `not_running` 并跳过查票/查价 |
+| 独立车站大屏页 / 批量刷新 | `static/index.html` 的 `#tab-screen`、`main.py` 的 `/api/station_trains/batch` 与 `/api/crawl/station_trains/batch` |
+| 省市范围全量爬取 | `app/crawl_scope.py`、`crawl_all_timetables.py`、`crawl_nationwide.py` 兼容入口、`main.py` 的 `/api/crawl/scope/*`、前端 `#cs-*` |
 | 限速快慢/风控策略 | `crawler.py`（`MIN_FLOOR/MAX_CEIL`、`_note_ok/_note_throttled`） |
 | 换乘最短/最长等待、方案 C 异站建边与计价 | `geo.py`（`DISTANCE_TIER_BREAKPOINTS`/`compute_smart_extra`/`eval_cross_pair`/`StationGeoIndex`）；`transfer.py`（`eff_min`/`cross_candidates`）；API 半径与减时参数 |
 | 地理坐标采集、43 城重轨名单与多维质检 | `geo.py`（`GeoCoordCrawler`/`RAIL_TRANSIT_CITIES`/`CROSS_CITY_TRANSIT_ZONES`/`audit_station_coords`/`manual_nominatim_lookup`）；`crawl_geo_coords.py` |
@@ -632,7 +727,7 @@ python3 crawl_geo_coords.py --audit-only        # 仅离线运行多维质检与
 3. 余票乘车日期以**查询日期**为准，勿用 `start_train_date`（始发日）。
 4. 大屏/时刻表入库是"先删后插"的整份覆盖；余票/票价是按唯一键 upsert。
 5. 推算方案 `date_assumed=True`，会被 `_assumed_conflict` 用当日权威余票校验剔除。
-6. 改后端代码后需重启服务（uvicorn 可启用 `--reload`）；前端改 `index.html` 刷新浏览器即可。
+6. 改后端代码后需重启 `app.server`/`launcher.py`/EXE；前端改 `index.html` 刷新浏览器即可。
 7. 所有抓取原始返回都进 `raw_payloads`，排查解析问题先查留档（`source` 区分 crawl/import/test）。
 8. 一个 `train_no` = 一趟物理车次的**单一方向**，途中会换显示车次码（厦门北→兰州记 `Z126/Z127`，
    兰州→厦门北是另一个 `train_no`，记 `Z125/Z128`，且停站表不同）。因此"大屏车次码与时刻表车次码
@@ -670,7 +765,7 @@ python3 crawl_geo_coords.py --audit-only        # 仅离线运行多维质检与
      需先在 `127.0.0.1:8306` 起服务，端口可作第 1 个参数。
   2. **进程内跑引擎**（`verify_complete.py`、`verify_fix_xmb_pt.py`、`_abfilter*.py`、`bench_*.py`、
      `diag_z12x_*.py`、`diag_price_rank.py`、`diag_1122_sm.py` 等）：直接 import `app.transfer`，
-     不需要起服务，改完后端可先用它自检，再重启 uvicorn 验证接口。
+     不需要起服务，改完后端可先用它自检，再重启 `app.server`/EXE 验证接口。
   3. **只查库/带参数**（`diag_sm_b_22.py` 只读 SQLite；`ab_counts.py`、`ab_z126.py`、`ab_bounded.py`
      接受 `<module>` 参数，用于对比 HEAD 版本与当前版本的引擎结果）。
 - `diagnostics/_premove_backup/` 是从仓库根搬来的原件备份；`diagnostics/_scratch/` 是脚本输出与

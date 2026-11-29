@@ -18,9 +18,9 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from . import db
+from . import db, paths
 
-GEO_STATE_PATH = Path(__file__).resolve().parent.parent / "data" / "crawl_geo_coords_state.json"
+GEO_STATE_PATH = paths.data_dir() / "crawl_geo_coords_state.json"
 
 CHINA_BBOX = (17.5, 72.5, 54.5, 136.0)  # (min_lat, min_lon, max_lat, max_lon)
 MAX_CROSS_RADIUS_KM = 100.0
@@ -930,6 +930,7 @@ CHINA_OVERPASS_TILES: tuple[tuple[str, tuple[float, float, float, float]], ...] 
 )
 
 _nom_lock = threading.Lock()
+_geo_state_lock = threading.Lock()
 _last_nom_ts = 0.0
 
 
@@ -986,10 +987,16 @@ def load_geo_state(state_path: Path = GEO_STATE_PATH, reset: bool = False) -> di
 
 def save_geo_state(state: dict, state_path: Path = GEO_STATE_PATH):
     state_path.parent.mkdir(parents=True, exist_ok=True)
-    state["last_updated"] = db.cn_now().isoformat(timespec="seconds")
-    tmp = state_path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(state_path)
+    # WHY: 多个地理任务可能同时保存断点；Windows 不允许并发替换同一目标文件，
+    # 因此除独立临时文件外，还必须串行化写入与 replace。
+    tmp = state_path.with_name(f".{state_path.name}.{threading.get_ident()}.{time.time_ns()}.tmp")
+    with _geo_state_lock:
+        state["last_updated"] = db.cn_now().isoformat(timespec="seconds")
+        try:
+            tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(state_path)
+        finally:
+            tmp.unlink(missing_ok=True)
 
 
 def geo_coverage_status() -> dict:
@@ -1361,7 +1368,6 @@ def manual_nominatim_lookup(telecode: str, http_fn=None) -> dict:
         wait_need = NOMINATIM_COOLDOWN_SEC - (now - _last_nom_ts)
         if wait_need > 0:
             raise ValueError(f"Nominatim 手工点查需遵守公开服务礼貌间隔（请等待 {wait_need:.1f} 秒后再试）")
-        _last_nom_ts = now
 
     fn = http_fn or _http_request
     name = st["name"]
@@ -1370,6 +1376,13 @@ def manual_nominatim_lookup(telecode: str, http_fn=None) -> dict:
     if city and norm_city(city) not in name:
         queries.append(f"{norm_city(city)} {name}站")
     for q in queries:
+        # WHY: 首次查询无结果时的第二次补查同样必须遵守 Nominatim 1.5 秒间隔，
+        # 不能只在函数入口做一次门禁。
+        with _nom_lock:
+            wait_need = NOMINATIM_COOLDOWN_SEC - (time.monotonic() - _last_nom_ts)
+            if wait_need > 0:
+                time.sleep(wait_need)
+            _last_nom_ts = time.monotonic()
         raw = fn(
             NOMINATIM_SEARCH_URL,
             params={"q": q, "format": "jsonv2", "limit": 5, "countrycodes": "cn", "accept-language": "zh-CN"},

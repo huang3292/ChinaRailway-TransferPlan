@@ -4,135 +4,136 @@ import threading
 import time
 import uuid
 from datetime import date as dt_date
-from pathlib import Path
 
-try:
-    from fastapi import FastAPI, HTTPException, UploadFile
-    from fastapi.responses import FileResponse
-    from fastapi.staticfiles import StaticFiles
-    from pydantic import BaseModel
-except ImportError:
-    import types as _types
-    from typing import Any as _Any, Union as _Union, get_args as _get_args, get_origin as _get_origin, get_type_hints as _get_type_hints
+import types as _types
+from typing import Any as _Any, Union as _Union, get_args as _get_args, get_origin as _get_origin, get_type_hints as _get_type_hints
 
-    class HTTPException(Exception):
-        def __init__(self, status_code: int, detail: str = ""):
-            super().__init__(detail)
-            self.status_code = status_code
-            self.detail = detail
 
-    class UploadFile:
-        def __init__(self, filename: str = "", content: bytes = b""):
-            self.filename = filename
-            self._content = content
+class HTTPException(Exception):
+    def __init__(self, status_code: int, detail: str = ""):
+        super().__init__(detail)
+        self.status_code = status_code
+        self.detail = detail
 
-        async def read(self) -> bytes:
-            return self._content
 
-    class FileResponse:
-        def __init__(self, path):
-            self.path = str(path)
+class UploadFile:
+    def __init__(self, filename: str = "", content: bytes = b""):
+        self.filename = filename
+        self._content = content
 
-    class StaticFiles:
-        def __init__(self, directory):
-            self.directory = str(directory)
+    async def read(self) -> bytes:
+        return self._content
 
-    def _coerce_field(val, tp):
-        if tp is None or tp is _Any:
-            return val
-        origin = _get_origin(tp)
-        if origin in (_types.UnionType, _Union):
-            args = _get_args(tp)
-            if val is None and any(a is type(None) for a in args):
-                return None
-            non_none = [a for a in args if a is not type(None)]
-            if val == "" and len(non_none) == 1 and non_none[0] in (int, float):
-                return None
-            if len(non_none) == 1:
-                return _coerce_field(val, non_none[0])
-            return val
-        if origin is list:
-            item_tp = (_get_args(tp) or (_Any,))[0]
-            return [_coerce_field(x, item_tp) for x in (val or [])]
-        if isinstance(tp, type) and issubclass(tp, BaseModel) and isinstance(val, dict):
-            return tp(**val)
-        if tp is bool and not isinstance(val, bool):
-            return str(val).strip().lower() in ("1", "true", "yes", "on") if isinstance(val, str) else bool(val)
-        if tp is str and val is not None and not isinstance(val, str):
-            return str(val)
-        if tp is int and not isinstance(val, int):
-            return int(val)
-        if tp is float and not isinstance(val, float):
-            return float(val)
+
+class FileResponse:
+    def __init__(self, path):
+        self.path = str(path)
+
+
+class StaticFiles:
+    def __init__(self, directory):
+        self.directory = str(directory)
+
+
+def _coerce_field(val, tp):
+    if tp is None or tp is _Any:
         return val
-
-    class BaseModel:
-        def __init__(self, **kw):
-            cls = self.__class__
-            try:
-                hints = _get_type_hints(cls, globalns=globals(), localns=locals())
-            except Exception:
-                hints = dict(getattr(cls, "__annotations__", {}))
-            for k, tp in hints.items():
-                if k in kw:
-                    setattr(self, k, _coerce_field(kw[k], tp))
-                elif hasattr(cls, k):
-                    val = getattr(cls, k)
-                    setattr(self, k, list(val) if isinstance(val, list) else dict(val) if isinstance(val, dict) else val)
-                else:
-                    raise ValueError(f"缺少必填字段: {k}")
-            for k, v in kw.items():
-                if k not in hints:
-                    setattr(self, k, v)
-
-        def model_dump(self, exclude=None):
-            ex = exclude or set()
-            return {k: v for k, v in self.__dict__.items() if k not in ex}
-
-    class _Route:
-        def __init__(self, methods: set[str], path: str, endpoint):
-            self.methods = methods
-            self.path = path
-            self.endpoint = endpoint
-
-    class FastAPI:
-        def __init__(self, title: str = ""):
-            self.title = title
-            self.routes: list[_Route] = []
-            self.startup_handlers: list = []
-            self.mounts: list[tuple[str, StaticFiles]] = []
-
-        def on_event(self, event: str):
-            def _dec(fn):
-                if event == "startup":
-                    self.startup_handlers.append(fn)
-                return fn
-            return _dec
-
-        def _add(self, method: str, path: str):
-            def _dec(fn):
-                self.routes.append(_Route({method}, path, fn))
-                return fn
-            return _dec
-
-        def get(self, path: str):
-            return self._add("GET", path)
-
-        def post(self, path: str):
-            return self._add("POST", path)
-
-        def delete(self, path: str):
-            return self._add("DELETE", path)
-
-        def mount(self, path: str, app_obj, name: str = ""):
-            self.mounts.append((path.rstrip("/"), app_obj))
+    origin = _get_origin(tp)
+    if origin in (_types.UnionType, _Union):
+        args = _get_args(tp)
+        if val is None and any(a is type(None) for a in args):
+            return None
+        non_none = [a for a in args if a is not type(None)]
+        if val == "" and len(non_none) == 1 and non_none[0] in (int, float):
+            return None
+        if len(non_none) == 1:
+            return _coerce_field(val, non_none[0])
+        return val
+    if origin is list:
+        item_tp = (_get_args(tp) or (_Any,))[0]
+        return [_coerce_field(x, item_tp) for x in (val or [])]
+    if isinstance(tp, type) and issubclass(tp, BaseModel) and isinstance(val, dict):
+        return tp(**val)
+    if tp is bool and not isinstance(val, bool):
+        return str(val).strip().lower() in ("1", "true", "yes", "on") if isinstance(val, str) else bool(val)
+    if tp is str and val is not None and not isinstance(val, str):
+        return str(val)
+    if tp is int and not isinstance(val, int):
+        return int(val)
+    if tp is float and not isinstance(val, float):
+        return float(val)
+    return val
 
 
-from . import china_geo, db, geo, importer, parsers, rail_lines, transfer
+class BaseModel:
+    def __init__(self, **kw):
+        cls = self.__class__
+        try:
+            hints = _get_type_hints(cls, globalns=globals(), localns=locals())
+        except Exception:
+            hints = dict(getattr(cls, "__annotations__", {}))
+        for k, tp in hints.items():
+            if k in kw:
+                setattr(self, k, _coerce_field(kw[k], tp))
+            elif hasattr(cls, k):
+                val = getattr(cls, k)
+                setattr(self, k, list(val) if isinstance(val, list) else dict(val) if isinstance(val, dict) else val)
+            else:
+                raise ValueError(f"缺少必填字段: {k}")
+        for k, v in kw.items():
+            if k not in hints:
+                setattr(self, k, v)
+
+    def model_dump(self, exclude=None):
+        ex = exclude or set()
+        return {k: v for k, v in self.__dict__.items() if k not in ex}
+
+
+class _Route:
+    def __init__(self, methods: set[str], path: str, endpoint):
+        self.methods = methods
+        self.path = path
+        self.endpoint = endpoint
+
+
+class MiniApp:
+    def __init__(self, title: str = ""):
+        self.title = title
+        self.routes: list[_Route] = []
+        self.startup_handlers: list = []
+        self.mounts: list[tuple[str, StaticFiles]] = []
+
+    def on_event(self, event: str):
+        def _dec(fn):
+            if event == "startup":
+                self.startup_handlers.append(fn)
+            return fn
+        return _dec
+
+    def _add(self, method: str, path: str):
+        def _dec(fn):
+            self.routes.append(_Route({method}, path, fn))
+            return fn
+        return _dec
+
+    def get(self, path: str):
+        return self._add("GET", path)
+
+    def post(self, path: str):
+        return self._add("POST", path)
+
+    def delete(self, path: str):
+        return self._add("DELETE", path)
+
+    def mount(self, path: str, app_obj, name: str = ""):
+        self.mounts.append((path.rstrip("/"), app_obj))
+
+
+from . import china_geo, crawl_scope, db, geo, importer, parsers, paths, rail_lines, transfer
 from .crawler import CrawlCancelled, CrawlError, crawler, station_timetable_context
 
-app = FastAPI(title="12306 智能中转")
-STATIC = Path(__file__).resolve().parent.parent / "static"
+app = MiniApp(title="12306 智能中转")
+STATIC = paths.resource_path("static")
 
 _jobs_lock = threading.Lock()
 jobs: dict[str, dict] = {}
@@ -184,6 +185,18 @@ def _create_job(initial: dict) -> tuple[str, threading.Event]:
         jobs[job_id] = initial
         _job_cancels[job_id] = ev
     return job_id, ev
+
+
+def _start_job_thread(job_id: str, target, args=(), kwargs=None):
+    thread = threading.Thread(
+        target=target,
+        args=args,
+        kwargs=kwargs or {},
+        name=f"job-{job_id}",
+        daemon=True,
+    )
+    thread.start()
+    return thread
 
 
 def _job_update(job_id: str, **kwargs):
@@ -384,7 +397,7 @@ def index():
 @app.get("/api/stats")
 def stats():
     out = {}
-    for t in ("stations", "station_trains", "train_stops", "tickets", "prices", "raw_payloads"):
+    for t in ("stations", "station_trains", "station_screen_coverage", "train_stops", "tickets", "prices", "raw_payloads"):
         out[t] = db.rows(f"SELECT COUNT(*) c FROM {t}")[0]["c"]
     return out
 
@@ -589,6 +602,193 @@ def crawl_station_trains(body: StationDate):
     return _run(crawler.crawl_station_trains, s["telecode"], body.date)
 
 
+class StationScreenBatchReq(BaseModel):
+    telecodes: list[str]
+    date: str
+
+
+def _station_screen_batch_job(job_id: str, ev: threading.Event, stations: list[dict], date: str):
+    crawler.set_cancel_event(ev)
+    result = {"date": date, "requested": len(stations), "done": 0, "saved": 0, "errors": []}
+    try:
+        for idx, st in enumerate(stations, 1):
+            if ev.is_set():
+                _job_update(job_id, status="cancelled", result=result)
+                return
+            tc, name = st["telecode"], st["name"]
+            _job_update(job_id, current=f"车站大屏 {name}({tc}) {idx}/{len(stations)}")
+            try:
+                crawled = crawler.crawl_station_trains(tc, date)
+                result["saved"] += int(crawled.get("saved") or 0)
+            except CrawlCancelled:
+                _job_update(job_id, status="cancelled", result=result)
+                return
+            except Exception as e:
+                result["errors"].append(f"{name}({tc}): {e}")
+                _job_append(job_id, "errors", result["errors"][-1])
+            result["done"] = idx
+            _job_update(job_id, done=idx, result=result)
+        _job_update(job_id, status="cancelled" if ev.is_set() else "done", result=result)
+    except Exception as e:
+        result["errors"].append(str(e))
+        _job_update(job_id, status="error", error=str(e), result=result)
+    finally:
+        crawler.set_cancel_event(None)
+
+
+@app.post("/api/crawl/station_trains/batch")
+def crawl_station_trains_batch(body: StationScreenBatchReq):
+    _check_date(body.date)
+    codes = list(dict.fromkeys(str(tc).strip().upper() for tc in body.telecodes if str(tc).strip()))
+    if not codes:
+        raise HTTPException(400, "请至少选择一个车站")
+    if len(codes) > 50:
+        raise HTTPException(400, "单批最多刷新 50 个车站，请缩小范围")
+    stations = []
+    for tc in codes:
+        st = db.resolve_station(tc)
+        if not st:
+            raise HTTPException(400, f"未知车站电报码：{tc}")
+        stations.append(st)
+    job_id, ev = _create_job({
+        "status": "running", "done": 0, "total": len(stations), "phase": "station_screen",
+        "current": "", "log": [], "errors": [], "result": {},
+    })
+    _start_job_thread(job_id, _station_screen_batch_job, args=(job_id, ev, stations, body.date))
+    return {"job_id": job_id, "stations": len(stations)}
+
+
+class CrawlScopeReq(BaseModel):
+    scope: str = "nationwide"
+    province: str = ""
+    city: str = ""
+    station_mode: str = "all"
+    query: str = ""
+    telecodes: list[str] = []
+    date: str = ""
+    phase: str = "all"
+    force: bool = False
+    retry_errors: bool = False
+    skip_db_screens: bool = False
+    refresh_stations: bool = True
+    ignore_maintenance: bool = False
+    rate_mode: str = "auto"
+    interval: float | None = None
+
+
+def _scope_stations_or_400(body: CrawlScopeReq) -> list[dict]:
+    scope = crawl_scope.normalize_scope(body.scope)
+    mode = crawl_scope.normalize_mode(body.station_mode)
+    stations = crawl_scope.resolve_scope_stations(
+        scope=scope, province=body.province, city=body.city, station_mode=mode,
+        query=body.query, telecodes=body.telecodes,
+    )
+    if not stations:
+        if body.phase == "stations" or (body.refresh_stations and body.phase in ("all", "screens")):
+            return []
+        raise HTTPException(400, "所选范围没有匹配到车站，请检查省份、城市或五档选站条件")
+    if body.phase != "stations" and len(stations) > 1000:
+        raise HTTPException(400, f"所选范围共 {len(stations)} 站，超过单任务 1000 站上限，请缩小范围")
+    return stations
+
+
+def _scope_train_count(stations: list[dict], date: str) -> int:
+    codes = [s["telecode"] for s in stations]
+    if not codes:
+        return 0
+    total = 0
+    for start in range(0, len(codes), 400):
+        chunk = codes[start:start + 400]
+        ph = ",".join("?" * len(chunk))
+        total += db.rows(
+            f"""SELECT COUNT(DISTINCT train_no) c FROM station_trains
+                WHERE (query_date=? OR station_train_date=?) AND station_telecode IN ({ph})""",
+            (date, date, *chunk),
+        )[0]["c"]
+    return total
+
+
+@app.post("/api/crawl/scope/preview")
+def crawl_scope_preview(body: CrawlScopeReq):
+    if body.date:
+        _check_date(body.date)
+    if body.phase not in ("all", "stations", "screens", "timetables"):
+        raise HTTPException(400, "phase 必须为 all / stations / screens / timetables")
+    stations = _scope_stations_or_400(body)
+    date = body.date or db.cn_today().isoformat()
+    train_count = _scope_train_count(stations, date) if body.phase in ("all", "timetables") else 0
+    screen_count = len(stations) if body.phase in ("all", "screens") else 0
+    return {
+        "scope_key": crawl_scope.scope_fingerprint(
+            scope=body.scope, province=body.province, city=body.city,
+            station_mode=body.station_mode, query=body.query, telecodes=body.telecodes,
+        ),
+        "stations_total": len(stations),
+        "sample": [{"name": s["name"], "telecode": s["telecode"], "city": s.get("city", "")}
+                   for s in stations[:20]],
+        "estimated_screen_requests": screen_count,
+        "estimated_timetable_requests": train_count,
+        "estimated_requests": screen_count + train_count + (1 if body.phase == "stations" else 0),
+    }
+
+
+def _scope_crawl_job(job_id: str, ev: threading.Event, body: CrawlScopeReq):
+    from crawl_all_timetables import run_crawl
+
+    def on_prog(p: dict):
+        kw = {}
+        for key in ("phase", "done", "total", "elapsed_sec", "eta_sec"):
+            if key in p:
+                kw[key] = p[key]
+        if p.get("phase") and p.get("phase") != "done":
+            kw["current"] = f"{p.get('phase')} {p.get('done', 0)}/{p.get('total', 0)}"
+        if isinstance(p.get("summary"), dict):
+            kw["result"] = p["summary"]
+        _job_update(job_id, **kw)
+
+    try:
+        summary = run_crawl(
+            date=body.date, phase=body.phase, stations=body.query, scope=body.scope,
+            province=body.province, city=body.city, station_mode=body.station_mode,
+            telecodes=body.telecodes, force=body.force, retry_errors=body.retry_errors,
+            skip_db_screens=body.skip_db_screens, refresh_stations=body.refresh_stations,
+            ignore_maintenance=body.ignore_maintenance, rate_mode=body.rate_mode,
+            interval=body.interval, state_path=None, max_stations=1000,
+            log_path=paths.data_dir() / f"scope_crawl_{job_id}.log",
+            cancel_event=ev, progress_cb=on_prog,
+        )
+        _job_update(job_id, status="cancelled" if summary.get("interrupted") else "done",
+                    result=summary, current="")
+    except CrawlCancelled:
+        _job_update(job_id, status="cancelled", current="")
+    except Exception as e:
+        _job_update(job_id, status="error", error=str(e), current="")
+    finally:
+        crawler.set_cancel_event(None)
+
+
+@app.post("/api/crawl/scope/start")
+def crawl_scope_start(body: CrawlScopeReq):
+    _check_date(body.date)
+    if body.phase not in ("all", "stations", "screens", "timetables"):
+        raise HTTPException(400, "phase 必须为 all / stations / screens / timetables")
+    stations = _scope_stations_or_400(body)
+    job_id, ev = _create_job({
+        "status": "running", "done": 0, "total": len(stations), "phase": "init",
+        "current": "", "log": [], "errors": [], "result": {},
+    })
+    _start_job_thread(job_id, _scope_crawl_job, args=(job_id, ev, body))
+    return {"job_id": job_id, "stations": len(stations), "scope_key": crawl_scope.scope_fingerprint(
+        scope=body.scope, province=body.province, city=body.city,
+        station_mode=body.station_mode, query=body.query, telecodes=body.telecodes,
+    )}
+
+
+@app.get("/api/crawl/scope/meta")
+def crawl_scope_meta(province: str = ""):
+    return crawl_scope.scope_metadata(province)
+
+
 class TimetableReq(BaseModel):
     train_no: str
     live_train_no: str | None = None
@@ -659,8 +859,7 @@ def crawl_tickets(body: TicketReq):
             pass
     if body.with_prices:
         job_id, ev = _create_job({"status": "running", "done": 0, "total": 0, "errors": []})
-        threading.Thread(target=_price_job, args=(job_id, ev, f["telecode"], t["telecode"], body.date),
-                         daemon=True).start()
+        _start_job_thread(job_id, _price_job, args=(job_id, ev, f["telecode"], t["telecode"], body.date))
         result["price_job"] = job_id
     return result
 
@@ -979,12 +1178,12 @@ def import_route(body: RouteImportReq):
         raise HTTPException(400, db.station_resolve_error(missing, miss_mode))
     job_id, ev = _create_job({"status": "running", "done": 0, "total": 0, "phase": "init",
                                "current": "", "truncated": 0, "log": [], "errors": [], "result": {}})
-    threading.Thread(
-        target=_route_job,
+    _start_job_thread(
+        job_id,
+        _route_job,
         args=(job_id, ev, body.from_city, body.to_city, body.date, body.deep,
               body.city_mode, body.from_city_mode, body.to_city_mode),
-        daemon=True,
-    ).start()
+    )
     return {"job_id": job_id,
             "from_stations": [s["name"] for s in fstations],
             "to_stations": [s["name"] for s in tstations],
@@ -1011,10 +1210,87 @@ def station_trains(station: str, date: str | None = None):
     return rows
 
 
+@app.get("/api/station_trains/batch")
+def station_trains_batch(telecodes: str, date: str):
+    _check_date(date)
+    codes = list(dict.fromkeys(x.strip().upper() for x in telecodes.split(",") if x.strip()))
+    if not codes:
+        raise HTTPException(400, "请至少选择一个车站")
+    if len(codes) > 50:
+        raise HTTPException(400, "单批最多查看 50 个车站")
+    known = {r["telecode"]: r for r in db.rows(
+        "SELECT telecode,name FROM stations WHERE telecode IN (%s)" % ",".join("?" * len(codes)),
+        tuple(codes),
+    )}
+    missing = [tc for tc in codes if tc not in known]
+    if missing:
+        raise HTTPException(400, "未知车站电报码：" + ",".join(missing))
+    rows = db.rows(
+        """SELECT st.*, r.fetched_at FROM station_trains st
+           LEFT JOIN raw_payloads r ON r.id=st.raw_id
+           WHERE st.station_train_date=? AND st.station_telecode IN (%s)
+           ORDER BY st.station_telecode, st.start_time""" % ",".join("?" * len(codes)),
+        (date, *codes),
+    )
+    for r in rows:
+        _apply_train_features(r, style=(r.get("train_style") or r.get("jiaolu_train_style") or ""),
+                              train_flag=(r.get("train_flag") or ""))
+    grouped = {tc: [] for tc in codes}
+    for r in rows:
+        grouped[r["station_telecode"]].append(r)
+    return {
+        "date": date,
+        "stations": [
+            {"telecode": tc, "name": known[tc]["name"], "rows": grouped[tc]}
+            for tc in codes
+        ],
+    }
+
+
+def _timetable_duration_min(stops: list[dict]) -> int | None:
+    first = stops[0]
+    start = transfer._minutes(first.get("start_time")) if stops else None
+    if start is None:
+        start = transfer._minutes(first.get("arrive_time")) if stops else None
+    if start is None:
+        return None
+    prev, last_arr = start, None
+    for s in stops[1:]:
+        arr = transfer._minutes(s.get("arrive_time"))
+        if arr is None:
+            continue
+        while arr < prev:
+            arr += 1440
+        dep = transfer._minutes(s.get("start_time"))
+        if dep is None:
+            dep = arr
+        while dep < arr:
+            dep += 1440
+        last_arr, prev = arr, dep
+    return last_arr - start if last_arr is not None else None
+
+
+def _attach_timetable_schedule_speed(res: dict, distance_map: dict) -> None:
+    rl, stops = res.get("rail_lines"), res.get("stops") or []
+    if not rl or len(stops) < 2:
+        return
+    first, last = stops[0], stops[-1]
+    transfer.attach_leg_schedule_speed({
+        "rail_lines": rl,
+        "train_no": res.get("train_no"),
+        "from_telecode": first.get("telecode"),
+        "from": first.get("station_name"),
+        "to_telecode": last.get("telecode"),
+        "to": last.get("station_name"),
+        "duration_min": _timetable_duration_min(stops),
+    }, distance_map)
+
+
 @app.get("/api/timetable")
 def timetable(train_no: str, live_train_no: str | None = None):
     n2c = db.station_lookup()
     cand_nos = [x for x in dict.fromkeys([live_train_no, train_no]) if x]
+    distance_map = transfer.load_leg_distances(cand_nos)
     styles = _train_style_map(cand_nos)
     tk_flags = {}
     if cand_nos:
@@ -1056,6 +1332,7 @@ def timetable(train_no: str, live_train_no: str | None = None):
                 )
                 if rl:
                     res["rail_lines"] = rl
+                    _attach_timetable_schedule_speed(res, distance_map)
                 hops = rail_lines.infer_timetable_hops(stops, train_code=code or "", train_style=res["train_style"])
                 for s, h in zip(stops, hops):
                     if h:
@@ -1100,6 +1377,7 @@ def timetable(train_no: str, live_train_no: str | None = None):
                 )
                 if rl:
                     res["rail_lines"] = rl
+                    _attach_timetable_schedule_speed(res, distance_map)
                 hops = rail_lines.infer_timetable_hops(stops, train_code=code or "", train_style=res["train_style"])
                 for s, h in zip(stops, hops):
                     if h:
@@ -1169,6 +1447,7 @@ def tickets(from_station: str, to_station: str, date: str):
     if not tk_rows:
         return tk_rows
     tns = list({r["train_no"] for r in tk_rows if r.get("train_no")})
+    distance_map = transfer.load_leg_distances(tns)
     styles = _train_style_map(tns)
     price_buckets: dict[tuple[str, str, str], dict[str, list[dict]]] = {}
     if tns:
@@ -1209,6 +1488,20 @@ def tickets(from_station: str, to_station: str, date: str):
             stop_names=transfer._lookup_stop_names(r.get("train_no"), None, r.get("station_train_code")),
         )
         if rl:
+            duration = transfer._colon_dur(r.get("duration"))
+            if duration is None:
+                dep, arr = transfer._minutes(r.get("start_time")), transfer._minutes(r.get("arrive_time"))
+                if dep is not None and arr is not None:
+                    duration = arr - dep if arr >= dep else arr + 1440 - dep
+            transfer.attach_leg_schedule_speed({
+                "rail_lines": rl,
+                "train_no": r.get("train_no"),
+                "from_telecode": f["telecode"],
+                "from": f["name"],
+                "to_telecode": t["telecode"],
+                "to": t["name"],
+                "duration_min": duration,
+            }, distance_map)
             r["rail_lines"] = rl
         fno_s = str(r.get("from_station_no") or "").zfill(2)
         tno_s = str(r.get("to_station_no") or "").zfill(2)
@@ -1318,7 +1611,7 @@ def _validate_search_params(date: str, max_legs: int, cross_extra: int,
 # 数百 MB，会把服务端与浏览器一起打死的。要全量请显式 limit=0。
 @app.get("/api/transfers")
 def transfers(from_station: str, to_station: str, date: str,
-              min_wait: int = 30, max_wait: int = 360, limit: int = 1000,
+              min_wait: int = transfer.DEFAULT_MIN_WAIT, max_wait: int = transfer.DEFAULT_MAX_WAIT, limit: int = 1000,
               max_legs: int = 2, expand_city: bool = True,
               cross_extra: int = 60, frontier_k: int | None = None,
               prune_level: str = "balanced",
@@ -1381,8 +1674,8 @@ class TransferSearchReq(BaseModel):
     from_station: str
     to_station: str
     date: str
-    min_wait: int = 30
-    max_wait: int = 360
+    min_wait: int = transfer.DEFAULT_MIN_WAIT
+    max_wait: int = transfer.DEFAULT_MAX_WAIT
     limit: int = 1000
     max_legs: int = 2
     expand_city: bool = True
@@ -1568,7 +1861,7 @@ def start_transfers(body: TransferSearchReq):
         "sub_done": 0, "sub_total": 0,
         "current": "正在准备换乘搜索...", "errors": [], "result": {},
     })
-    threading.Thread(target=_transfer_search_job, args=(job_id, ev, body), daemon=True).start()
+    _start_job_thread(job_id, _transfer_search_job, args=(job_id, ev, body))
     return {"job_id": job_id}
 
 
@@ -1580,6 +1873,7 @@ def geo_status():
     st["default_radius_km"] = geo.DEFAULT_CROSS_RADIUS_KM
     st["default_proximity_m"] = geo.DEFAULT_TRANSIT_PROXIMITY_M
     st["default_discount_min"] = geo.DEFAULT_TRANSIT_DISCOUNT_MIN
+    st["transfer_facilities"] = db.transfer_facility_stats()
     return st
 
 
@@ -1606,7 +1900,9 @@ def geo_stations(status: str = "suspect", q: str = "", limit: int = 80):
     items = db.rows(
         f"""SELECT telecode, name, city, lat, lon, coord_source, coord_updated_at,
                    coord_status, coord_confidence, coord_issue,
-                   transit_zone_id, nearest_rail_stop_distance_m, rail_access_mode, is_major_hub
+                   transit_zone_id, nearest_rail_stop_distance_m, rail_access_mode, is_major_hub,
+                   transfer_facility_status, transfer_facility_source,
+                   transfer_facility_checked_at, transfer_facility_note
             FROM stations {where}
             ORDER BY CASE coord_status WHEN 'suspect' THEN 0 WHEN 'missing' THEN 1 WHEN 'ok' THEN 2 ELSE 3 END, name
             LIMIT ?""",
@@ -1724,8 +2020,59 @@ def geo_crawl_start(body: GeoCrawlReq):
         "sub_done": 0, "sub_total": 0, "current": "准备公共地理数据源抓取…",
         "log": [], "errors": [], "result": {},
     })
-    threading.Thread(target=_geo_crawl_job, args=(job_id, ev, body), daemon=True).start()
+    _start_job_thread(job_id, _geo_crawl_job, args=(job_id, ev, body))
     return {"job_id": job_id}
+
+
+class TransferFacilitySyncReq(BaseModel):
+    force: bool = False
+
+
+def _transfer_facilities_job(job_id: str, ev: threading.Event, force: bool):
+    crawler.set_cancel_event(ev)
+    try:
+        where = ("WHERE transfer_facility_source!='manual' OR transfer_facility_status='unknown'" if force else
+                 "WHERE transfer_facility_status='unknown' OR transfer_facility_status=''")
+        tcs = [r["telecode"] for r in db.rows(f"SELECT telecode FROM stations {where} ORDER BY telecode")]
+        _job_update(job_id, total=len(tcs), current=f"待同步 {len(tcs)} 站")
+
+        def on_prog(done: int, total: int, message: str):
+            _job_update(job_id, done=done, total=total, current=message)
+
+        res = crawler.crawl_transfer_facilities(tcs, cancel_event=ev, progress_cb=on_prog)
+        for err in res.get("errors") or []:
+            _job_append(job_id, "errors", err)
+        if ev.is_set():
+            _job_update(job_id, status="cancelled", result=res)
+        else:
+            _job_update(job_id, status="done", phase="done", result=res)
+    except CrawlCancelled:
+        _job_update(job_id, status="cancelled")
+    except Exception as e:
+        _job_update(job_id, status="error", error=str(e))
+    finally:
+        db.close_conn()
+
+
+@app.post("/api/geo/transfer_facilities/start")
+def transfer_facilities_start(body: TransferFacilitySyncReq):
+    job_id, ev = _create_job({
+        "status": "running", "phase": "facilities", "done": 0, "total": 0,
+        "current": "准备同步车站换乘设施清单…", "log": [], "errors": [], "result": {},
+    })
+    _start_job_thread(job_id, _transfer_facilities_job, args=(job_id, ev, body.force))
+    return {"job_id": job_id, "force": body.force}
+
+
+class TransferFacilityReq(BaseModel):
+    status: str
+    note: str = ""
+
+
+@app.post("/api/geo/transfer_facility/{telecode}")
+def transfer_facility_manual(telecode: str, body: TransferFacilityReq):
+    station = _run(db.set_transfer_facility_manual, telecode, body.status, body.note)
+    return {"station": station, "transfer_facilities": db.transfer_facility_stats()}
 
 
 @app.get("/api/transfer_groups")
@@ -1875,6 +2222,7 @@ class PlanLeg(BaseModel):
     arrive: str | None = None
     from_station_no: str | None = None
     to_station_no: str | None = None
+    service_check: str = ""
 
 
 class PlanTicketsReq(BaseModel):
@@ -1900,6 +2248,8 @@ def _hm_slice(s: str | None) -> str:
 def plan_tickets(body: PlanTicketsReq):
     legs, seen = [], set()
     for l in body.legs:
+        if l.service_check == "not_running":
+            continue
         _check_date(l.date)
         fs = db.resolve_station(l.from_telecode) if l.from_telecode else db.resolve_station(l.from_name)
         ts = db.resolve_station(l.to_telecode) if l.to_telecode else db.resolve_station(l.to_name)
@@ -1927,12 +2277,12 @@ def plan_tickets(body: PlanTicketsReq):
     max_sc = max(0, min(int(body.max_style_screens or 0), 10))
     job_id, ev = _create_job({"status": "running", "phase": "tickets", "done": 0, "total": 0,
                                "current": "正在准备查询余票...", "errors": [], "result": {}})
-    threading.Thread(
-        target=_plan_tickets_job,
+    _start_job_thread(
+        job_id,
+        _plan_tickets_job,
         args=(job_id, ev, legs),
         kwargs={"fetch_styles": bool(body.fetch_styles), "max_style_screens": max_sc},
-        daemon=True,
-    ).start()
+    )
     return {"job_id": job_id, "legs": len(legs)}
 
 
@@ -2002,6 +2352,15 @@ def _plan_tickets_job(job_id: str, ev: threading.Event, legs: list[dict],
                 return dh, ah
             return db_sched.get((l["train_no"], l["from"], l["to"]), ("", ""))
 
+        distance_map: dict = {}
+        loaded_distance_tns: set[str] = set()
+
+        def ensure_distances(tns, force: bool = False) -> None:
+            missing = {x for x in tns if x and (force or x not in loaded_distance_tns)}
+            if missing:
+                distance_map.update(transfer.load_leg_distances(missing))
+                loaded_distance_tns.update(missing)
+
         def find_tk(maps, l: dict):
             """三层实时余票匹配：train_no 精确 -> 同大类数字(T↔N,K↔V) -> 同物理时刻(K8278→V4278)。
 
@@ -2069,6 +2428,7 @@ def _plan_tickets_job(job_id: str, ev: threading.Event, legs: list[dict],
 
         def build_out(maps, allow_missing_error: bool) -> dict:
             out = {}
+            ensure_distances([l["train_no"] for l in legs] + [r["train_no"] for r in maps[0].values()])
             for l in legs:
                 pair = (l["from"], l["to"], l["date"])
                 res = {}
@@ -2146,6 +2506,27 @@ def _plan_tickets_job(job_id: str, ev: threading.Event, legs: list[dict],
                     ),
                 )
                 if rl:
+                    duration = None
+                    if len(l.get("depart") or "") >= 16 and len(l.get("arrive") or "") >= 16:
+                        try:
+                            duration = transfer._epoch(l["arrive"]) - transfer._epoch(l["depart"])
+                        except (TypeError, ValueError):
+                            pass
+                    if duration is None:
+                        dh, ah = _leg_times(l)
+                        dep, arr = transfer._minutes(dh), transfer._minutes(ah)
+                        if dep is not None and arr is not None:
+                            duration = arr - dep if arr >= dep else arr + 1440 - dep
+                    transfer.attach_leg_schedule_speed({
+                        "rail_lines": rl,
+                        "train_no": r["train_no"] if r else l["train_no"],
+                        "live_train_no": r["train_no"] if r and r["train_no"] != l["train_no"] else None,
+                        "from_telecode": l["from"],
+                        "from": l.get("from_name") or tc_name.get(l["from"], ""),
+                        "to_telecode": l["to"],
+                        "to": l.get("to_name") or tc_name.get(l["to"], ""),
+                        "duration_min": duration,
+                    }, distance_map)
                     res["rail_lines"] = rl
                 if res:
                     out[l["key"]] = res
@@ -2285,10 +2666,19 @@ def _plan_tickets_job(job_id: str, ev: threading.Event, legs: list[dict],
                         except Exception:
                             # 车型大屏补查失败不阻断余票/票价成功返回
                             pass
+                    ensure_distances(
+                        [l["train_no"] for l in legs] + [r["train_no"] for r in maps[0].values()],
+                        force=True,
+                    )
                     _job_inc(job_id, "done")
                     _job_update(job_id, result=build_out(maps, True))
 
         _job_update(job_id, result=build_out(maps, True), phase="done", status="done")
+    except CrawlCancelled:
+        _job_update(job_id, status="cancelled")
+    except Exception as e:
+        _job_append(job_id, "errors", f"查票任务异常：{e}")
+        _job_update(job_id, status="error", error=str(e))
     finally:
         crawler.set_cancel_event(None)
         db.close_conn()

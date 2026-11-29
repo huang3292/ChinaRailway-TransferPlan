@@ -1,7 +1,9 @@
+import gc
 import json
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 from pathlib import Path
@@ -24,9 +26,23 @@ class TempDBTestCase(unittest.TestCase):
         db.init_db()
 
     def tearDown(self):
+        # WHY: 后台任务/HTTP 线程使用线程局部 SQLite 连接；必须等线程退出后再删临时库，
+        # 否则 Windows 会因连接仍占用而抛 WinError 32。
+        for thread in threading.enumerate():
+            if thread.name.startswith("job-"):
+                thread.join(timeout=5)
         db.close_conn()
         db.DB_PATH = self._orig_db_path
-        self._tmp.cleanup()
+        last_error = None
+        for _ in range(20):
+            try:
+                self._tmp.cleanup()
+                return
+            except PermissionError as exc:
+                last_error = exc
+                gc.collect()
+                time.sleep(0.05)
+        raise last_error
 
 
 class TestParsersAndSamples(TempDBTestCase):
@@ -87,6 +103,15 @@ class TestParsersAndSamples(TempDBTestCase):
         self.assertTrue(parsers.running_fig_allows("20260126#1#1#20261124", "2026-11-20"))
         self.assertFalse(parsers.running_fig_allows("20260126#1#1#20261124", "2026-11-25"))
         self.assertFalse(parsers.running_fig_allows("20260126#1#1#20261124", "2026-01-25"))
+        weekly = "20260126#113#7#20501231"  # 周一、五、六、日
+        self.assertTrue(parsers.running_fig_allows(weekly, "2026-01-26"))
+        self.assertTrue(parsers.running_fig_allows(weekly, "2026-01-30"))
+        self.assertTrue(parsers.running_fig_allows(weekly, "2026-01-31"))
+        self.assertTrue(parsers.running_fig_allows(weekly, "2026-02-01"))
+        self.assertFalse(parsers.running_fig_allows(weekly, "2026-01-27"))
+        self.assertTrue(parsers.running_fig_allows("20260126#1#2#20261124", "2026-11-20"))
+        self.assertFalse(parsers.running_fig_allows("20260126#1#2#20261124", "2026-11-21"))
+        self.assertIsNone(parsers.running_fig_allows("20260126#1#0#20261124", "2026-11-20"))
         self.assertIsNone(parsers.running_fig_allows(None, "2026-11-20"))
         self.assertIsNone(parsers.running_fig_allows("bad-fig", "2026-11-20"))
 
@@ -177,13 +202,180 @@ class TestTransferFixes(TempDBTestCase):
                    VALUES('AAA','甲站','2026-11-19','G30','TN30','2026-11-19','2026-11-19',1,'08:30','08:30',
                      '甲站','AAA','丙站','CCC','20261101#1#1#20261119','08:30','11:30','3小时0分')"""
             )
+            # 车次4：源日期 11/19 在周四开行，但查询日 11/20 不在该周周期内，不能按每日开行平移。
+            conn.execute(
+                """INSERT INTO station_trains(station_telecode,station_name,query_date,station_train_code,train_no,
+                     station_train_date,start_train_date,station_no,arrive_time,start_time,start_station_name,
+                     start_station_telecode,end_station_name,end_station_telecode,running_fig,start_start_time,end_arrive_time,running_time)
+                   VALUES('AAA','甲站','2026-11-19','G40','TN40','2026-11-19','2026-11-19',1,'09:00','09:00',
+                     '甲站','AAA','丙站','CCC','20261105#1#7#20261130','09:00','12:00','3小时0分')"""
+            )
 
         res = transfer.search("甲站", "丙站", "2026-11-20", expand_city=False)
         direct_nos = [p["legs"][0]["train_no"] for p in res["direct"]]
-        self.assertNotIn("TN30", direct_nos)
+        self.assertEqual(set(direct_nos), {"TN20", "TN30", "TN40"})
+        self.assertEqual(direct_nos[0], "TN20")
+        by_no = {p["legs"][0]["train_no"]: p["legs"][0] for p in res["direct"]}
+        self.assertEqual(by_no["TN30"]["service_check"], "not_running")
+        self.assertEqual(by_no["TN40"]["service_check"], "not_running")
+        self.assertNotEqual(by_no["TN20"]["service_check"], "not_running")
         # TN20 从甲站出发后续到丙站可直达，但 TN10(甲->乙)+TN20(乙->甲->丙) 的换乘经过甲站，必须被折返过滤剔除
-        self.assertEqual(direct_nos, ["TN20"])
         self.assertEqual(len(res["transfers"]), 0)
+
+    def test_dominance_never_hides_normal_plan_for_not_running(self):
+        self.assertFalse(transfer._dominates(
+            2, 0, 100, (), 0, 30, 100, 1,
+            2, 0, 120, (), 0, 30, 100, 1,
+            k_not_running=True, p_not_running=False,
+        ))
+
+    def test_timetable_running_fig_uses_actual_service_date(self):
+        from datetime import date, datetime
+
+        stops = [
+            {"station_no": 1, "station_name": "甲站", "telecode": "AAA", "enabled": 1,
+             "arr": 22 * 60, "dep": 22 * 60, "key": "AAA"},
+            {"station_no": 2, "station_name": "乙站", "telecode": "BBB", "enabled": 1,
+             "arr": 30 * 60, "dep": 30 * 60, "key": "BBB"},
+            {"station_no": 3, "station_name": "丙站", "telecode": "CCC", "enabled": 1,
+             "arr": 33 * 60, "dep": 33 * 60, "key": "CCC"},
+        ]
+        train = transfer.Train("TN50", "G50", "2026-11-19", stops)
+        cities = (
+            {"AAA": "甲市", "BBB": "乙市", "CCC": "丙市"},
+            {"甲市": {"AAA"}, "乙市": {"BBB"}, "丙市": {"CCC"}},
+            {"AAA": "甲站", "BBB": "乙站", "CCC": "丙站"},
+        )
+        base = datetime(2026, 11, 20)
+        # 乙站 11/20 06:00 上车，实际始发日是 11/19；周四运行图有效，不能误用查询日 11/20 判停运。
+        direct, _ = transfer._search_timetable(
+            [train], {"BBB"}, {"CCC"}, base, 5, 600, {}, {}, {}, {}, cities,
+            need_transfers=False, fig_by_no={"TN50": {"20261105#1#7#20261130"}},
+        )
+        self.assertEqual([p["legs"][0]["train_no"] for p in direct], ["TN50"])
+        direct, _ = transfer._search_timetable(
+            [train], {"BBB"}, {"CCC"}, base, 5, 600, {}, {}, {}, {}, cities,
+            need_transfers=False, fig_by_no={"TN50": {"20261102#1#7#20261130"}},
+        )
+        self.assertEqual(len(direct), 1)
+        self.assertEqual(direct[0]["legs"][0]["service_check"], "not_running")
+        # 旧周期仍有效也不能污染已过期的最新周期；按始发日选最近一期运行图。
+        direct, _ = transfer._search_timetable(
+            [train], {"BBB"}, {"CCC"}, base, 5, 600, {}, {}, {}, {}, cities,
+            need_transfers=False,
+            fig_by_no={"TN50": {
+                date(2026, 10, 1).toordinal(): {"20261001#1#1#20261130"},
+                date(2026, 11, 1).toordinal(): {"20261101#1#1#20261118"},
+            }},
+        )
+        self.assertEqual(len(direct), 1)
+        self.assertEqual(direct[0]["legs"][0]["service_check"], "not_running")
+        direct, _ = transfer._search_timetable(
+            [train], {"BBB"}, {"CCC"}, base, 5, 600, {}, {}, {}, {}, cities,
+            need_transfers=False,
+            fig_by_no={"TN50": {date(2026, 11, 1).toordinal(): {
+                "20261001#1#1#20261130", "20261101#1#1#20261118",
+            }}},
+        )
+        self.assertEqual(len(direct), 1)
+        self.assertEqual(direct[0]["legs"][0]["service_check"], "not_running")
+        direct, _ = transfer._search_timetable(
+            [train], {"BBB"}, {"CCC"}, base, 5, 600, {}, {}, {}, {}, cities,
+            need_transfers=False,
+            fig_by_no={"TN50": {date(2026, 11, 1).toordinal(): {
+                "20261101#1#1#20261118", "20261115#1#1#20261130",
+            }}},
+        )
+        self.assertEqual([p["legs"][0]["train_no"] for p in direct], ["TN50"])
+        multi_day = transfer.Train("TN51", "G51", "2026-11-18", [
+            {"station_no": 1, "station_name": "甲站", "telecode": "AAA", "enabled": 1,
+             "arr": 60, "dep": 60, "key": "AAA"},
+            {"station_no": 2, "station_name": "乙站", "telecode": "BBB", "enabled": 1,
+             "arr": 2940, "dep": 2940, "key": "BBB"},
+            {"station_no": 3, "station_name": "丙站", "telecode": "CCC", "enabled": 1,
+             "arr": 3000, "dep": 3000, "key": "CCC"},
+        ])
+        direct, _ = transfer._search_timetable(
+            [multi_day], {"BBB"}, {"CCC"}, base, 5, 600, {}, {}, {}, {}, cities,
+            need_transfers=False, fig_by_no={"TN51": {date(2026, 11, 18).toordinal(): {"20261118#1#1#20261130"}}},
+        )
+        self.assertEqual([p["legs"][0]["train_no"] for p in direct], ["TN51"])
+
+    def test_empty_station_screen_blocks_stale_timetable(self):
+        self._seed_stations([
+            ("AAA", "甲站", "jia", "j", "甲市"),
+            ("CCC", "丙站", "bing", "b", "丙市"),
+        ])
+        with db.tx() as conn:
+            conn.executemany(
+                """INSERT INTO train_stops(train_no,station_train_code,train_date,station_no,
+                     station_name,telecode,arrive_time,start_time,enabled)
+                   VALUES(?,?,?,?,?,?,?,?,?)""",
+                [
+                    ("TN60", "G60", "2026-11-19", 1, "甲站", "AAA", "08:00", "08:00", 1),
+                    ("TN60", "G60", "2026-11-19", 2, "丙站", "CCC", "10:00", "10:00", 1),
+                ],
+            )
+        importer.ingest(
+            '{"data":[]}', "station_screen", ctx={"station": "AAA", "date": "2026-11-20"},
+            source="test",
+        )
+        self.assertEqual(db.rows(
+            "SELECT status FROM station_screen_coverage WHERE station_telecode='AAA' AND service_date='2026-11-20'"
+        )[0]["status"], "empty")
+        res = transfer.search("甲站", "丙站", "2026-11-20", expand_city=False, max_legs=1)
+        self.assertIn("TN60", [p["legs"][0]["train_no"] for p in res["direct"]])
+        self.assertEqual(res["direct"][0]["legs"][0]["service_check"], "not_running")
+        with db.tx() as conn:
+            conn.execute(
+                """INSERT INTO tickets(train_no,station_train_code,train_date,from_telecode,to_telecode,
+                     from_station_no,to_station_no,seats,can_web_buy)
+                   VALUES('TN60','G60','2026-11-20','AAA','CCC','01','02','{"yz":"有"}','Y')"""
+            )
+        res = transfer.search("甲站", "丙站", "2026-11-20", expand_city=False, max_legs=1)
+        self.assertEqual(res["direct"][0]["legs"][0]["service_check"], "ticket")
+        with db.tx() as conn:
+            conn.execute("DELETE FROM tickets WHERE train_no='TN60'")
+            conn.execute("DELETE FROM station_screen_coverage WHERE station_telecode='AAA' AND service_date='2026-11-20'")
+        res = transfer.search("甲站", "丙站", "2026-11-20", expand_city=False, max_legs=1)
+        self.assertIn("TN60", [p["legs"][0]["train_no"] for p in res["direct"]])
+        self.assertEqual(res["direct"][0]["legs"][0]["service_check"], "unknown")
+        with db.tx() as conn:
+            conn.execute(
+                "INSERT INTO station_screen_coverage(station_telecode,service_date,status,fetched_at) VALUES('AAA','2026-11-20','empty','2026-11-20T00:00:00')"
+            )
+        db.clear_cache()
+        self.assertEqual(db.rows("SELECT COUNT(*) n FROM station_screen_coverage")[0]["n"], 0)
+
+    def test_empty_screen_blocks_bridged_screen_candidate(self):
+        self._seed_stations([
+            ("AAA", "甲站", "jia", "j", "甲市"),
+            ("BBB", "乙站", "yi", "y", "乙市"),
+        ])
+        with db.tx() as conn:
+            conn.executemany(
+                """INSERT INTO train_stops(train_no,station_train_code,train_date,station_no,
+                     station_name,telecode,arrive_time,start_time,enabled)
+                   VALUES(?,?,?,?,?,?,?,?,?)""",
+                [
+                    ("TN70", "G70", "2026-11-19", 1, "甲站", "AAA", "08:00", "08:00", 1),
+                    ("TN70", "G70", "2026-11-19", 2, "乙站", "BBB", "10:00", "10:00", 1),
+                ],
+            )
+            conn.execute(
+                """INSERT INTO station_trains(station_telecode,station_name,station_train_code,train_no,
+                     station_train_date,start_train_date,station_no,arrive_time,start_time,
+                     start_station_name,start_station_telecode,end_station_name,end_station_telecode)
+                   VALUES('BBB','乙站','G70','TN70','2026-11-19','2026-11-19',2,'10:00','10:00',
+                     '甲站','AAA','乙站','BBB')"""
+            )
+        importer.ingest(
+            '{"data":[]}', "station_screen", ctx={"station": "AAA", "date": "2026-11-20"},
+            source="test",
+        )
+        res = transfer.search("甲站", "乙站", "2026-11-20", expand_city=False, max_legs=1)
+        self.assertIn("TN70", [p["legs"][0]["train_no"] for p in res["direct"]])
+        self.assertEqual(res["direct"][0]["legs"][0]["service_check"], "not_running")
 
     def test_timetable_multiple_city_stops_and_cross_extra(self):
         self._seed_stations([
@@ -359,6 +551,71 @@ class TestTransferFixes(TempDBTestCase):
 
 
 
+class TestTransferFacilityCache(TempDBTestCase):
+    def _seed_stations(self):
+        with db.tx() as conn:
+            conn.executemany(
+                "INSERT INTO stations(telecode,name,pinyin,short,city) VALUES(?,?,?,?,?)",
+                [("AOH", "上海虹桥", "shanghaihongqiao", "ahhq", "上海"),
+                 ("VNP", "北京南", "beijingnan", "bjn", "北京")],
+            )
+
+    def test_manual_override_map_stats_and_advice(self):
+        from app import transfer
+
+        self._seed_stations()
+        db.set_transfer_facility_manual("AOH", "listed", "人工确认有通道")
+        db.set_transfer_facility_manual("VNP", "not_listed")
+        fmap = db.transfer_facility_map(["AOH", "VNP"])
+        self.assertEqual(fmap["AOH"]["transfer_facility_source"], "manual")
+        self.assertEqual(fmap["VNP"]["transfer_facility_status"], "not_listed")
+        stats = db.transfer_facility_stats()
+        self.assertEqual((stats["listed"], stats["not_listed"], stats["manual"]), (1, 1, 2))
+
+        plans = [{"transfers": [
+            {"telecode": "AOH", "same": True, "wait_min": 15},
+            {"telecode": "VNP", "same": True, "wait_min": 19},
+        ]}]
+        transfer.attach_transfer_facilities(plans)
+        self.assertEqual(plans[0]["transfers"][0]["transfer_recommendation"], "caution")
+        self.assertEqual(plans[0]["transfers"][1]["transfer_recommendation"], "not_recommended")
+        with self.assertRaises(ValueError):
+            db.set_transfer_facility_manual("AOH", "yes")
+
+    def test_crawler_batch_facility_parse_and_archive(self):
+        from app import crawler as crawler_mod
+
+        payload = {"status": 0, "httpCode": 200, "content": {"data": [
+            {"code": 4, "title": "中转换乘", "stationList": [
+                {"stationTelecode": "AOH", "stationName": "上海虹桥"}
+            ]}
+        ]}}
+        c = crawler_mod.Crawler()
+        with mock.patch.object(c, "_json", return_value=payload) as m_json, \
+             mock.patch("app.crawler.db.archive_raw", return_value=7) as m_archive, \
+             mock.patch("app.crawler.db.update_transfer_facilities") as m_update:
+            res = c.crawl_transfer_facilities(["AOH", "VNP"])
+        self.assertEqual((res["listed"], res["not_listed"], res["requests"]), (1, 1, 1))
+        self.assertEqual(res["raw_ids"], [7])
+        self.assertEqual(m_json.call_args.kwargs["params"]["stationTelecode"], "AOH,VNP")
+        m_archive.assert_called_once()
+        records = m_update.call_args.args[0]
+        self.assertEqual([(r["telecode"], r["status"]) for r in records],
+                         [("AOH", "listed"), ("VNP", "not_listed")])
+
+    def test_geo_status_and_manual_api_expose_facility_cache(self):
+        from app import main as main_mod
+
+        self._seed_stations()
+        st = main_mod.geo_status()
+        self.assertEqual(st["transfer_facilities"]["unknown"], 2)
+        out = main_mod.transfer_facility_manual(
+            "AOH", main_mod.TransferFacilityReq(status="listed", note="人工确认")
+        )
+        self.assertEqual(out["station"]["transfer_facility_status"], "listed")
+        self.assertEqual(out["transfer_facilities"]["listed"], 1)
+
+
 class TestCrawlerAndMainStubbed(TempDBTestCase):
     @classmethod
     def setUpClass(cls):
@@ -384,6 +641,31 @@ class TestCrawlerAndMainStubbed(TempDBTestCase):
             with self.assertRaises(crawler_mod.CrawlError):
                 c.crawl_tickets("BJP", "SHH", "2026-12-31")
         self.assertEqual(c.status()["interval"], 1.0)
+
+    def test_default_transfer_wait_values(self):
+        import inspect
+        from app import main as main_mod, transfer
+
+        req = main_mod.TransferSearchReq(from_station="北京", to_station="上海", date="2099-01-01")
+        self.assertEqual(req.min_wait, 5)
+        self.assertEqual(req.max_wait, 600)
+        params = inspect.signature(transfer.search).parameters
+        self.assertEqual(params["min_wait"].default, 5)
+        self.assertEqual(params["max_wait"].default, 600)
+
+    def test_plan_tickets_job_exception_marks_error(self):
+        from app import main as main_mod
+
+        jid, ev = main_mod._create_job({"status": "running", "done": 0, "total": 0, "errors": [], "result": {}})
+        with mock.patch("app.main.transfer._load_sno", side_effect=RuntimeError("boom")):
+            main_mod._plan_tickets_job(
+                jid, ev,
+                [{"key": "k1", "train_no": "T1", "train": "G1", "from": "BJP", "to": "SHH",
+                  "from_name": "北京", "to_name": "上海", "date": "2099-01-01"}],
+            )
+        status = main_mod.job_status(jid)
+        self.assertEqual(status["status"], "error")
+        self.assertIn("boom", status["error"])
 
     def test_main_job_eviction_cancel_and_plan_tickets_cache(self):
         from app import main as main_mod
@@ -585,6 +867,91 @@ class TestCrawlerAndMainStubbed(TempDBTestCase):
         self.assertEqual(res["saved"], 0)
         self.assertEqual(c._left_ticket_url, "leftTicket/queryB")
         self.assertTrue(c._inited)
+
+    def test_raw_http_metadata_and_error_archive(self):
+        from app import crawler as crawler_mod
+
+        c = crawler_mod.Crawler()
+        importer.ingest(
+            '{"data":[]}', "station_screen", ctx={"station": "AAA", "date": "2026-11-20"},
+            source="test", http_meta={"http_status": 200, "response_headers": {"x-test": "ok"}},
+        )
+        row = db.rows("SELECT http_status,response_headers,error FROM raw_payloads ORDER BY id DESC LIMIT 1")[0]
+        self.assertEqual(row["http_status"], 200)
+        self.assertEqual(json.loads(row["response_headers"]), {"x-test": "ok"})
+        self.assertIsNone(row["error"])
+        resp = types.SimpleNamespace(status_code=503, headers={"retry-after": "5"}, text="maintenance")
+        c._archive_http_error("GET", "https://example.invalid", params={"a": 1},
+                              error="HTTP 503", resp=resp)
+        row = db.rows("SELECT api_type,params,payload,http_status,response_headers,error FROM raw_payloads ORDER BY id DESC LIMIT 1")[0]
+        self.assertEqual(row["api_type"], "http_error")
+        self.assertEqual(row["payload"], "maintenance")
+        self.assertEqual(row["http_status"], 503)
+        self.assertEqual(json.loads(row["params"])["url"], "https://example.invalid")
+        self.assertIn("HTTP 503", row["error"])
+        payload = {"status": False, "messages": ["系统维护"]}
+        with mock.patch.object(c, "_json", return_value=payload):
+            with self.assertRaises(crawler_mod.CrawlError):
+                c.crawl_station_trains("AAA", "2026-11-20")
+        row = db.rows("SELECT api_type,payload,error FROM raw_payloads ORDER BY id DESC LIMIT 1")[0]
+        self.assertEqual(row["api_type"], "http_error")
+        self.assertEqual(json.loads(row["payload"]), payload)
+        self.assertIn("系统维护", row["error"])
+        before = db.rows("SELECT COUNT(*) n FROM raw_payloads WHERE api_type='http_error'")[0]["n"]
+        with mock.patch.object(c, "_json", side_effect=[{"data": {}}, {"status": False, "messages": ["备用接口维护"]}]):
+            with self.assertRaises(ValueError):
+                c.crawl_timetable("TN1", "2026-11-20", "AAA", "BBB")
+        after = db.rows("SELECT COUNT(*) n FROM raw_payloads WHERE api_type='http_error'")[0]["n"]
+        self.assertEqual(after - before, 2)
+
+    def test_station_screen_no_data_message_is_authoritative_empty(self):
+        from app import crawler as crawler_mod
+
+        c = crawler_mod.Crawler()
+        with mock.patch.object(c, "_json", return_value={"status": False, "errorMsg": "暂无数据"}):
+            res = c.crawl_station_trains("AAA", "2026-11-20")
+        self.assertEqual(res["parsed"], 0)
+        self.assertEqual(db.rows(
+            "SELECT status FROM station_screen_coverage WHERE station_telecode='AAA' AND service_date='2026-11-20'"
+        )[0]["status"], "empty")
+
+    def test_station_screen_batch_view_and_refresh_job(self):
+        from app import main as main_mod
+
+        with db.tx() as conn:
+            conn.executemany(
+                "INSERT INTO stations(telecode,name,pinyin,short,city) VALUES(?,?,?,?,?)",
+                [("AAA", "甲站", "jia", "j", "甲市"), ("BBB", "乙站", "yi", "y", "乙市")],
+            )
+            conn.execute(
+                """INSERT INTO station_trains(station_telecode,station_name,station_train_code,train_no,
+                   station_train_date,start_train_date,station_no,arrive_time,start_time,running_fig)
+                   VALUES('AAA','甲站','G1','TN1','2026-11-20','2026-11-20',1,'08:00','08:00','20261101#1#1#20261130')"""
+            )
+        out = main_mod.station_trains_batch("AAA,BBB", "2026-11-20")
+        self.assertEqual([s["telecode"] for s in out["stations"]], ["AAA", "BBB"])
+        self.assertEqual(len(out["stations"][0]["rows"]), 1)
+        self.assertEqual(out["stations"][1]["rows"], [])
+        jid, ev = main_mod._create_job({
+            "status": "running", "done": 0, "total": 2, "phase": "station_screen",
+            "current": "", "log": [], "errors": [], "result": {},
+        })
+        with mock.patch.object(main_mod.crawler, "crawl_station_trains",
+                               side_effect=lambda tc, d: {"saved": 1}) as m_scr:
+            main_mod._station_screen_batch_job(jid, ev, out["stations"], "2026-11-20")
+        self.assertEqual([c.args for c in m_scr.call_args_list], [("AAA", "2026-11-20"), ("BBB", "2026-11-20")])
+        self.assertEqual(main_mod.jobs[jid]["status"], "done")
+        self.assertEqual(main_mod.jobs[jid]["result"]["saved"], 2)
+        jid2, ev2 = main_mod._create_job({
+            "status": "running", "done": 0, "total": 1, "phase": "station_screen",
+            "current": "", "log": [], "errors": [], "result": {},
+        })
+        def cancel_on_return(tc, d):
+            ev2.set()
+            return {"saved": 1}
+        with mock.patch.object(main_mod.crawler, "crawl_station_trains", side_effect=cancel_on_return):
+            main_mod._station_screen_batch_job(jid2, ev2, out["stations"][:1], "2026-11-20")
+        self.assertEqual(main_mod.jobs[jid2]["status"], "cancelled")
 
     def test_route_job_class_priority_truncation_date_validation_and_import_file(self):
         import asyncio
@@ -886,7 +1253,10 @@ class TestStdlibHTTPServer(TempDBTestCase):
                 with urllib.request.urlopen(r, timeout=5) as resp:
                     return resp.status, resp.read()
             except urllib.error.HTTPError as e:
-                return e.code, e.read()
+                try:
+                    return e.code, e.read()
+                finally:
+                    e.close()
 
         try:
             # 1) 首页与统计接口
@@ -961,6 +1331,7 @@ class TestStdlibHTTPServer(TempDBTestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+            t.join(timeout=5)
 
 
 class TestStrictPruningEnhancements(TempDBTestCase):
@@ -1098,11 +1469,14 @@ class TestInMemoryCacheAndBatching(TempDBTestCase):
         transfer.invalidate_cache()
 
         # 1) 并发冷启动检索应安全完成
+        def search_worker():
+            try:
+                return transfer.search("厦门北", "南平市", "2026-11-21", max_legs=2)
+            finally:
+                db.close_conn()
+
         with ThreadPoolExecutor(max_workers=3) as pool:
-            futs = [
-                pool.submit(transfer.search, "厦门北", "南平市", "2026-11-21", max_legs=2)
-                for _ in range(3)
-            ]
+            futs = [pool.submit(search_worker) for _ in range(3)]
             results = [f.result() for f in futs]
         db.close_conn()
         for r in results:
@@ -1660,6 +2034,95 @@ class TestNationwideTimetablesAndTicketsAPI(TempDBTestCase):
         self.assertIn("renderMobileLegHtml", html_text)
         self.assertIn("tt-track", html_text)
         self.assertIn("actualDurTxt", html_text)
+
+    def test_scope_resolution_five_modes_and_checkpoint_isolation(self):
+        from app import crawl_scope
+        import crawl_all_timetables as cat
+
+        with db.tx() as conn:
+            conn.executemany(
+                "INSERT INTO stations(telecode,name,pinyin,short,city) VALUES(?,?,?,?,?)",
+                [
+                    ("XMS", "厦门", "xiamen", "xm", "厦门"),
+                    ("XKS", "厦门北", "xiamenbei", "xmb", "厦门"),
+                    ("XBS", "厦门高崎", "xiamengaoqi", "xmgq", "厦门"),
+                    ("FZ", "福州", "fuzhou", "fz", "福州"),
+                    ("JJ", "晋江", "jinjiang", "jj", "泉州"),
+                ],
+            )
+        province = crawl_scope.resolve_scope_stations(scope="province", province="福建", station_mode="all")
+        self.assertEqual({s["telecode"] for s in province}, {"XMS", "XKS", "XBS", "FZ", "JJ"})
+        city = crawl_scope.resolve_scope_stations(scope="city", city="厦门", station_mode="all")
+        self.assertEqual({s["telecode"] for s in city}, {"XMS", "XKS", "XBS"})
+        name = crawl_scope.resolve_scope_stations(scope="city", city="厦门", station_mode="name", query="厦门")
+        self.assertEqual({s["telecode"] for s in name}, {"XMS", "XKS", "XBS"})
+        string = crawl_scope.resolve_scope_stations(scope="city", city="厦门", station_mode="string", query="厦门:北")
+        self.assertEqual([s["telecode"] for s in string], ["XKS"])
+        mixed = crawl_scope.resolve_scope_stations(scope="custom", station_mode="mixed", query="厦门,福州")
+        self.assertEqual({s["telecode"] for s in mixed}, {"XMS", "FZ"})
+        self.assertEqual(crawl_scope.resolve_scope_stations(scope="custom"), [])
+        self.assertNotEqual(
+            crawl_scope.scope_fingerprint(scope="city", city="厦门"),
+            crawl_scope.scope_fingerprint(scope="city", city="福州"),
+        )
+        state_file = Path(self._tmp.name) / "scope_state.json"
+        cat.save_state(state_file, {"date": "2026-11-20", "scope_key": "a", "done_stations": ["XMS"]})
+        self.assertEqual(cat.load_state(state_file, "2026-11-20", scope_key="a")["done_stations"], ["XMS"])
+        self.assertEqual(cat.load_state(state_file, "2026-11-20", scope_key="b")["done_stations"], [])
+        cat.save_state(state_file, {"date": "2026-11-20", "done_stations": ["XMS"]})
+        self.assertEqual(cat.load_state(state_file, "2026-11-20", scope_key="nationwide")["done_stations"], ["XMS"])
+        self.assertEqual(cat.load_state(state_file, "2026-11-20", scope_key="province")["done_stations"], [])
+
+    def test_scope_preview_and_job_use_shared_resolver(self):
+        from app import main as main_mod, crawl_scope
+        import crawl_all_timetables as cat
+
+        with db.tx() as conn:
+            conn.executemany(
+                "INSERT INTO stations(telecode,name,pinyin,short,city) VALUES(?,?,?,?,?)",
+                [("XMS", "厦门", "xm", "xm", "厦门"), ("XKS", "厦门北", "xmb", "xmb", "厦门")],
+            )
+            conn.execute(
+                """INSERT INTO station_trains(station_telecode,station_name,station_train_code,train_no,
+                   station_train_date,start_train_date,station_no) VALUES('XMS','厦门','G1','TN1','2026-11-20','2026-11-20',1)"""
+            )
+        body = main_mod.CrawlScopeReq(scope="city", city="厦门", date="2026-11-20", phase="all")
+        preview = main_mod.crawl_scope_preview(body)
+        self.assertEqual(preview["stations_total"], 2)
+        self.assertEqual(preview["estimated_screen_requests"], 2)
+        self.assertEqual(preview["estimated_timetable_requests"], 1)
+        jid, ev = main_mod._create_job({
+            "status": "running", "done": 0, "total": 2, "phase": "init",
+            "current": "", "log": [], "errors": [], "result": {},
+        })
+        summary = {"interrupted": False, "scope_key": preview["scope_key"], "stations_total": 2}
+        with mock.patch.object(cat, "run_crawl", return_value=summary) as m_run:
+            main_mod._scope_crawl_job(jid, ev, body)
+        self.assertEqual(m_run.call_args.kwargs["scope"], "city")
+        self.assertEqual(m_run.call_args.kwargs["city"], "厦门")
+        self.assertEqual(main_mod.jobs[jid]["status"], "done")
+        args = cat.build_parser().parse_args([
+            "--scope", "province", "--province", "福建", "--city", "厦门",
+            "--station-mode", "all", "--date", "2026-11-20",
+        ])
+        self.assertEqual((args.scope, args.province, args.city, args.station_mode), ("province", "福建", "厦门", "all"))
+        import crawl_nationwide
+        with mock.patch.object(crawl_nationwide, "crawl_main", return_value=0) as m_compat:
+            crawl_nationwide.main(["2026-11-30", "--scope", "city", "--city", "厦门"])
+        self.assertEqual(m_compat.call_args.args[0][:2], ["--date", "2026-11-30"])
+        with mock.patch.object(cat.crawler, "crawl_station_trains") as m_screen:
+            with self.assertRaises(ValueError):
+                cat.run_crawl(
+                    date="2026-11-20", phase="screens", scope="city", city="厦门",
+                    refresh_stations=False, max_stations=1, ignore_maintenance=True,
+                    state_path=Path(self._tmp.name) / "limit_state.json",
+                    log_path=Path(self._tmp.name) / "limit.log",
+                )
+        m_screen.assert_not_called()
+        with mock.patch.object(crawl_scope, "resolve_scope_stations", return_value=[{"telecode": "XMS"}] * 1001):
+            self.assertEqual(len(main_mod._scope_stations_or_400(
+                main_mod.CrawlScopeReq(scope="nationwide", phase="stations")
+            )), 1001)
 
     def test_job_status_stage_local_eta_and_frozen_elapsed(self):
         from app import main as main_mod
@@ -2979,6 +3442,11 @@ class TestZnvZtkCompat(TempDBTestCase):
         self.assertEqual(len(transfer.filter_plans([emu_plan], exclude_prefixes="N")), 1)
         self.assertEqual(len(transfer.filter_plans([emu_plan], allow_prefixes="N")), 0)
 
+        with self.assertRaises(main_mod.HTTPException):
+            main_mod.plan_tickets(main_mod.PlanTicketsReq(legs=[main_mod.PlanLeg(
+                train_no="TN_STOP", train="G1", date="2026-11-27",
+                from_telecode="BJP", to_telecode="SHH", service_check="not_running",
+            )]))
         # _plan_tickets_job: K8278->V4278, K411->V411, 以及折角车 K884(270000K8842F)->V881(270000V88400) 均能命中实时余票与新票价
         main_mod.jobs.clear()
         main_mod._job_cancels.clear()
@@ -3090,6 +3558,46 @@ class TestZnvZtkCompat(TempDBTestCase):
 
 
 class TestAuditFixesRegression(TempDBTestCase):
+    def test_geo_state_concurrent_saves_use_unique_temp_files(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from app import geo
+
+        state_path = Path(self._tmp.name) / "geo_state.json"
+
+        def save_one(i):
+            geo.save_geo_state({"completed_tiles": [str(i)]}, state_path)
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(save_one, range(32)))
+        saved = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(len(saved["completed_tiles"]), 1)
+        self.assertEqual(list(Path(self._tmp.name).glob("*.tmp")), [])
+
+    def test_nominatim_fallback_query_respects_cooldown(self):
+        from app import geo
+
+        with db.tx() as conn:
+            conn.execute("INSERT INTO stations(telecode,name,city) VALUES('YNP','延平','南平')")
+        calls = []
+
+        def fake_http(url, **kwargs):
+            calls.append(url)
+            if len(calls) == 1:
+                return b"[]"
+            return json.dumps([{
+                "class": "railway", "type": "station", "lat": "31.2", "lon": "118.1",
+                "display_name": "延平站",
+            }]).encode("utf-8")
+
+        with mock.patch.object(geo, "_last_nom_ts", 0.0), \
+             mock.patch.object(geo.time, "monotonic", return_value=100.0), \
+             mock.patch.object(geo.time, "sleep") as sleeper:
+            result = geo.manual_nominatim_lookup("YNP", http_fn=fake_http)
+        self.assertEqual(result["source"], "nominatim_manual")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(sleeper.call_count, 1)
+        self.assertAlmostEqual(sleeper.call_args.args[0], geo.NOMINATIM_COOLDOWN_SEC)
+
     def test_zero_price_ignored_and_emu_tier_not_aliased(self):
         # 实测与估算中的 0 / 非正票价不应参与最低价排序
         leg_zero = {
@@ -3957,6 +4465,79 @@ class TestRailLineInference(TempDBTestCase):
         self.assertFalse(r_d_unk["certain"])
         self.assertEqual(set(r_d_unk["segments"][0]["lines"]), {"沪宁城际", "京沪线"})
 
+    def test_line_metadata_is_attached_only_to_certain_segments(self):
+        from app import rail_lines
+
+        r_hf = rail_lines.infer_leg_lines("福州", "延平", train_code="G163", train_style="CR400BF-Z")
+        self.assertEqual(
+            r_hf["segments"][0]["line_meta"],
+            {"design_speed_kmh": 350, "operating_speed_kmh": 300, "track_type": "无砟"},
+        )
+        r_xz = rail_lines.infer_leg_lines("厦门北", "漳州", train_code="G325", train_style="CR400BF")
+        self.assertNotIn("line_meta", r_xz["segments"][0])
+        r_mix = rail_lines.infer_leg_lines(
+            "福州南", "漳州", train_code="G1651",
+            stop_names=["福州南", "泉州南", "厦门北", "漳州"],
+        )
+        self.assertEqual(r_mix["segments"][0]["line_meta"]["design_speed_kmh"], 350)
+        self.assertNotIn("line_meta", r_mix["segments"][1])
+        for name, _, _, _ in rail_lines.LINE_DEFS:
+            self.assertEqual(
+                set(rail_lines.line_metadata(name)),
+                {"design_speed_kmh", "operating_speed_kmh", "track_type"},
+            )
+
+    def test_schedule_speed_requires_certain_line_and_valid_distance(self):
+        from app import rail_lines
+
+        certain = rail_lines.infer_leg_lines("福州", "延平", train_code="G163", train_style="CR400BF-Z")
+        rail_lines.attach_schedule_speed(certain, 200, 40)
+        self.assertEqual(certain["schedule_speed"]["avg_kmh"], 300.0)
+        self.assertEqual(certain["schedule_speed"]["distance_km"], 200.0)
+        self.assertEqual(certain["schedule_speed"]["duration_min"], 40)
+
+        candidate = rail_lines.infer_leg_lines("厦门北", "漳州", train_code="G325", train_style="CR400BF")
+        rail_lines.attach_schedule_speed(candidate, 60, 19)
+        self.assertNotIn("schedule_speed", candidate)
+        for km, minutes in ((None, 40), (0, 40), (-1, 40), (200, None), (200, 0), (1000, 60)):
+            fresh = rail_lines.infer_leg_lines("福州", "延平", train_code="G163", train_style="CR400BF-Z")
+            rail_lines.attach_schedule_speed(fresh, km, minutes)
+            self.assertNotIn("schedule_speed", fresh)
+
+    def test_timetable_duration_handles_midnight_and_missing_terminal_departure(self):
+        from app import main as main_mod
+
+        stops = [
+            {"start_time": "23:50", "arrive_time": "----"},
+            {"start_time": "00:05", "arrive_time": "00:03"},
+            {"start_time": "----", "arrive_time": "06:10"},
+        ]
+        self.assertEqual(main_mod._timetable_duration_min(stops), 380)
+
+    def test_conflicting_official_distances_are_not_used_for_speed(self):
+        from app import rail_lines, transfer
+
+        with db.tx() as conn:
+            conn.executemany(
+                """INSERT INTO station_trains(station_telecode,station_name,station_train_code,train_no,
+                                              station_train_date,station_no,distance)
+                   VALUES(?,?,?,?,?,?,?)""",
+                [
+                    ("FZS", "福州", "G168", "TN_CONFLICT", "2026-11-28", 1, 0),
+                    ("YPS", "延平", "G168", "TN_CONFLICT", "2026-11-28", 3, 200),
+                    ("FZS", "福州", "G168", "TN_CONFLICT", "2026-11-29", 1, 10),
+                ],
+            )
+        distances = transfer.load_leg_distances(["TN_CONFLICT"])
+        self.assertNotIn(("TN_CONFLICT", "FZS"), distances)
+        rl = rail_lines.infer_leg_lines("福州", "延平", train_code="G168", train_style="CR400BF-Z")
+        leg = {
+            "rail_lines": rl, "train_no": "TN_CONFLICT", "from_telecode": "FZS",
+            "to_telecode": "YPS", "duration_min": 40,
+        }
+        transfer.attach_leg_schedule_speed(leg, distances)
+        self.assertNotIn("schedule_speed", rl)
+
     def test_transfer_main_apis_and_ui_rail_line_integration(self):
         from datetime import timedelta
         from app import main as main_mod
@@ -3987,6 +4568,23 @@ class TestRailLineInference(TempDBTestCase):
                     ("55000D30500", "D305", "2026-11-28", 2, "上海", "SHH", "12:30", "12:30"),
                 ],
             )
+            conn.executemany(
+                """INSERT INTO station_trains(station_telecode,station_name,query_date,station_train_code,
+                                              train_no,station_train_date,start_train_date,station_no,arrive_time,
+                                              start_time,start_station_name,start_station_telecode,end_station_name,
+                                              end_station_telecode,distance)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                [
+                    ("FZS", "福州", "2026-11-28", "G168", "57000G16800", "2026-11-28", "2026-11-28", 1,
+                     "08:00", "08:00", "福州", "FZS", "延平", "YPS", 0),
+                    ("YPS", "延平", "2026-11-28", "G168", "57000G16800", "2026-11-28", "2026-11-28", 3,
+                     "08:40", "08:40", "福州", "FZS", "延平", "YPS", 200),
+                    ("XKS", "厦门北", "2026-11-28", "G325", "57000G32500", "2026-11-28", "2026-11-28", 1,
+                     "09:00", "09:00", "厦门北", "XKS", "漳州", "ZUS", 0),
+                    ("ZUS", "漳州", "2026-11-28", "G325", "57000G32500", "2026-11-28", "2026-11-28", 2,
+                     "09:19", "09:19", "厦门北", "XKS", "漳州", "ZUS", 60),
+                ],
+            )
             conn.execute(
                 """INSERT INTO tickets(train_no,station_train_code,train_date,from_telecode,to_telecode,
                                        from_station_no,to_station_no,start_time,arrive_time,duration,can_web_buy,seats,seat_types)
@@ -3997,18 +4595,25 @@ class TestRailLineInference(TempDBTestCase):
         leg_hf = res_hf["direct"][0]["legs"][0]
         self.assertTrue(leg_hf["rail_lines"]["certain"])
         self.assertEqual(leg_hf["rail_lines"]["summary"], "合福高铁")
+        self.assertEqual(leg_hf["rail_lines"]["segments"][0]["line_meta"]["design_speed_kmh"], 350)
+        self.assertEqual(leg_hf["rail_lines"]["schedule_speed"]["avg_kmh"], 300.0)
 
         res_xz = transfer.search("厦门北", "漳州", "2026-11-28", max_legs=1, expand_city=False)
         leg_xz = res_xz["direct"][0]["legs"][0]
         self.assertFalse(leg_xz["rail_lines"]["certain"])
         self.assertEqual(leg_xz["rail_lines"]["certain_summary"], "")
+        self.assertNotIn("schedule_speed", leg_xz["rail_lines"])
+        self.assertNotIn("line_meta", leg_xz["rail_lines"]["segments"][0])
 
         tk_api = main_mod.tickets("FZS", "YPS", "2026-11-28")
         self.assertEqual(tk_api[0]["rail_lines"]["summary"], "合福高铁")
+        self.assertEqual(tk_api[0]["rail_lines"]["schedule_speed"]["avg_kmh"], 300.0)
 
         tt_api = main_mod.timetable("57000G16800")
         self.assertEqual(tt_api["rail_lines"]["summary"], "合福高铁")
+        self.assertEqual(tt_api["rail_lines"]["schedule_speed"]["avg_kmh"], 300.0)
         self.assertEqual(tt_api["stops"][1]["rail_line"]["label"], "合福高铁")
+        self.assertEqual(tt_api["stops"][1]["rail_line"]["line_meta"]["track_type"], "无砟")
 
         tr_api = main_mod.trains("G168")
         self.assertEqual(tr_api[0]["rail_lines"]["summary"], "合福高铁")
@@ -4017,9 +4622,17 @@ class TestRailLineInference(TempDBTestCase):
         def fake_screen_nj(tc, date):
             with db.tx() as conn:
                 conn.execute(
-                    """INSERT INTO station_trains(station_telecode,station_name,query_date,station_train_code,
-                                                  train_no,station_train_date,start_train_date,train_style)
-                       VALUES('NKH','南京',?,'D305','55000D30500',?,?,'CRH2B')""",
+                    """INSERT OR IGNORE INTO station_trains(station_telecode,station_name,query_date,station_train_code,
+                                                  train_no,station_train_date,start_train_date,station_no,start_time,
+                                                  arrive_time,train_style,distance)
+                       VALUES('NKH','南京',?,'D305','55000D30500',?,?,1,'10:00','10:00','CRH2B',0)""",
+                    (date, date, date),
+                )
+                conn.execute(
+                    """INSERT OR IGNORE INTO station_trains(station_telecode,station_name,query_date,station_train_code,
+                                                  train_no,station_train_date,start_train_date,station_no,start_time,
+                                                  arrive_time,train_style,distance)
+                       VALUES('SHH','上海',?,'D305','55000D30500',?,?,2,'12:30','12:30','CRH2B',300)""",
                     (date, date, date),
                 )
             return {"parsed": 1}
@@ -4037,9 +4650,15 @@ class TestRailLineInference(TempDBTestCase):
         rl_out = main_mod.jobs[jid]["result"]["k1"]["rail_lines"]
         self.assertTrue(rl_out["certain"])
         self.assertEqual(rl_out["summary"], "沪宁城际")
+        self.assertEqual(rl_out["schedule_speed"]["avg_kmh"], 120.0)
 
         html = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
-        for token in ('id="s-line-mode"', 'id="d-line-mode"', "railLineMode", "function lineBadge(arg)", "rline-ok", "rline-cand"):
+        for token in ('id="s-line-mode"', 'id="d-line-mode"', "railLineMode", "function lineBadge(arg)", "rline-ok", "rline-cand",
+                      'class="disclaimer"', '非官方第三方项目', '不构成出行保证',
+                      'id="g-sync-facilities"', '官方标注中转换乘', '不推荐',
+                      'data-tab="screen"', 'id="sc-refresh"', '/api/station_trains/batch', 'function runningFigLabel',
+                      'id="cs-scope"', 'id="cs-province"', 'id="cs-start"', '/api/crawl/scope/preview',
+                      '当日不开行', 'berthSpecs', '接口未提供'):
             self.assertIn(token, html)
 
 

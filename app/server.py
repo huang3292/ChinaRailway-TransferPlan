@@ -1,15 +1,13 @@
-"""纯 Python 标准库 HTTP 服务端入口。
+"""基于标准库 HTTP 服务的运行入口。
 
-用于在无 uvicorn/fastapi 三方库环境下（或 AI Studio 预览容器 3000 端口）
-直接运行 app.main 中注册的全部路由与静态资源；本地完整安装依赖时仍可继续使用
-`uvicorn app.main:app`。
+直接调用 app.main 中注册的全部路由与静态资源；HTTP 抓取使用 requests，
+未安装 requests 的环境自动回退到 urllib。
 """
 import argparse
 import asyncio
 import email.parser
 import email.policy
 import inspect
-import io
 import json
 import mimetypes
 import os
@@ -26,24 +24,12 @@ from . import db, main
 
 
 def _collect_mounts():
-    """收集静态挂载。兜底 FastAPI 存在 app.mounts；真 FastAPI 的 app.mount
-    注册为 routes 里的 Starlette Mount（无 mounts 属性），需从 routes 里捡出。"""
-    mounts = list(getattr(main.app, "mounts", []) or [])
-    for r in getattr(main.app, "routes", []) or []:
-        app_obj = getattr(r, "app", None)
-        if app_obj is not None and hasattr(app_obj, "directory"):
-            mounts.append((getattr(r, "path", "/static"), app_obj))
-    return mounts
+    """收集 app.main 注册的静态目录挂载。"""
+    return list(getattr(main.app, "mounts", None) or [])
 
 
 def _make_upload_file(filename: str, content: bytes):
-    """兼容两种 UploadFile 构造签名：main 兜底类为 (filename, content)，
-    真 fastapi.UploadFile 为 (file, *, size, headers, filename)。"""
-    UF = main.UploadFile
-    try:
-        return UF(filename=filename, content=content)
-    except TypeError:
-        return UF(io.BytesIO(content), filename=filename)
+    return main.UploadFile(filename=filename, content=content)
 
 
 def _compile_routes():

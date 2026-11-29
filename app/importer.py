@@ -7,7 +7,7 @@ API_TYPES = ("stations", "left_ticket", "price", "train_stops", "station_screen"
 
 
 def ingest(text: str, api_type: str | None = None, ctx: dict | None = None,
-           source: str = "import") -> dict:
+           source: str = "import", http_meta: dict | None = None) -> dict:
     ctx = {k: v for k, v in (ctx or {}).items() if v}
     api_type = api_type or parsers.detect_type(text)
     if api_type not in API_TYPES:
@@ -31,17 +31,32 @@ def ingest(text: str, api_type: str | None = None, ctx: dict | None = None,
     # 单事务 + 写锁完成原始留档与结构化批量入库，将每次抓取的磁盘提交同步从 2~3 次降为 1 次
     # WHY: 若当日大屏已停运清空(valid empty list)，必须清理旧记录，否则过时停运车次会永久残留在 station_trains 中。
     with db._write_lock, db.tx() as conn:
+        http_status, response_headers = db._raw_http_fields(http_meta)
+        fetched_at = db.cn_now().isoformat(timespec="seconds")
         cur = conn.execute(
-            "INSERT INTO raw_payloads(api_type,params,source,fetched_at,payload) VALUES(?,?,?,?,?)",
+            """INSERT INTO raw_payloads(api_type,params,source,fetched_at,payload,
+                   http_status,response_headers,error) VALUES(?,?,?,?,?,?,?,?)""",
             (api_type, json.dumps(ctx, ensure_ascii=False), source,
-             db.cn_now().isoformat(timespec="seconds"), text),
+             fetched_at, text, http_status, response_headers, None),
         )
         raw_id = cur.lastrowid
-        if api_type == "station_screen" and not records:
+        st_tc = d_str = ""
+        if api_type == "station_screen":
             st_tc = str(ctx.get("station") or "").strip().upper()
             d_str = str(ctx.get("date") or "").strip()
             if len(d_str) == 8 and d_str.isdigit():
                 d_str = f"{d_str[:4]}-{d_str[4:6]}-{d_str[6:]}"
+            if st_tc and d_str:
+                # WHY: 空大屏是权威“该站该日无车”结果，必须单独留痕，避免旧时刻表继续平移出鬼车。
+                conn.execute(
+                    """INSERT INTO station_screen_coverage
+                         (station_telecode,service_date,status,fetched_at,raw_id)
+                       VALUES(?,?,?,?,?)
+                       ON CONFLICT(station_telecode,service_date) DO UPDATE SET
+                         status=excluded.status,fetched_at=excluded.fetched_at,raw_id=excluded.raw_id""",
+                    (st_tc, d_str, "ok" if records else "empty", fetched_at, raw_id),
+                )
+        if api_type == "station_screen" and not records:
             if st_tc and d_str:
                 conn.execute(
                     "DELETE FROM station_trains WHERE station_telecode=? AND station_train_date=?",

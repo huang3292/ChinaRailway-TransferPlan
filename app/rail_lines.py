@@ -479,6 +479,61 @@ LINE_DEFS: tuple[tuple[str, str, bool, tuple[tuple[str, ...], ...]], ...] = (
     ),
 )
 
+# WHY: 12306 不返回线路技术属性，只能内置高把握的线路级参考值。整条线跨区段降速/混铺时
+# 保留范围或“混合”，未知字段保持 None；这些值用于展示，不参与线路判定、搜索或计价。
+LINE_META: dict[str, dict] = {
+    "合福高铁": {"design_speed_kmh": 350, "operating_speed_kmh": 300, "track_type": "无砟"},
+    "甬广高铁(福厦段)": {"design_speed_kmh": 350, "operating_speed_kmh": 350, "track_type": "无砟"},
+    "杭深线": {"design_speed_kmh": "200–350", "operating_speed_kmh": "200–350", "track_type": "混合"},
+    "龙厦线": {"design_speed_kmh": 200, "operating_speed_kmh": 200, "track_type": None},
+    "昌福线(向莆)": {"design_speed_kmh": 200, "operating_speed_kmh": 200, "track_type": "有砟"},
+    "南龙线": {"design_speed_kmh": 200, "operating_speed_kmh": 200, "track_type": "有砟"},
+    "赣瑞龙线": {"design_speed_kmh": 200, "operating_speed_kmh": 200, "track_type": "有砟"},
+    "兴泉线": {"design_speed_kmh": 160, "operating_speed_kmh": 160, "track_type": "有砟"},
+    "衢宁线": {"design_speed_kmh": 160, "operating_speed_kmh": 160, "track_type": "有砟"},
+    "鹰厦线": {"design_speed_kmh": 120, "operating_speed_kmh": "80–120", "track_type": "有砟"},
+    "峰福线": {"design_speed_kmh": 120, "operating_speed_kmh": "80–120", "track_type": "有砟"},
+    "杭台高铁": {"design_speed_kmh": 350, "operating_speed_kmh": None, "track_type": "无砟"},
+    "金温新双线": {"design_speed_kmh": 200, "operating_speed_kmh": 200, "track_type": None},
+    "杭昌高铁": {"design_speed_kmh": 350, "operating_speed_kmh": 350, "track_type": "无砟"},
+    "京沪高铁": {"design_speed_kmh": 350, "operating_speed_kmh": 350, "track_type": "无砟"},
+    "京沪线": {"design_speed_kmh": 200, "operating_speed_kmh": 160, "track_type": "有砟"},
+    "京津城际": {"design_speed_kmh": 350, "operating_speed_kmh": 350, "track_type": "无砟"},
+    "沪宁城际": {"design_speed_kmh": 300, "operating_speed_kmh": 300, "track_type": "无砟"},
+    "沪昆高铁": {"design_speed_kmh": 350, "operating_speed_kmh": "300–350", "track_type": "无砟"},
+    "沪昆线": {"design_speed_kmh": 200, "operating_speed_kmh": "160–200", "track_type": "有砟"},
+    "宁杭高铁": {"design_speed_kmh": 350, "operating_speed_kmh": "300–350", "track_type": "无砟"},
+    "商合杭高铁": {"design_speed_kmh": 350, "operating_speed_kmh": "300–350", "track_type": "无砟"},
+    "京广高铁": {"design_speed_kmh": 350, "operating_speed_kmh": 350, "track_type": "无砟"},
+    "广深港高铁": {"design_speed_kmh": "200–350", "operating_speed_kmh": "200–350", "track_type": "无砟"},
+    "京广线": {"design_speed_kmh": 200, "operating_speed_kmh": 160, "track_type": "有砟"},
+    "京九线": {"design_speed_kmh": "160–200", "operating_speed_kmh": 160, "track_type": "有砟"},
+    "赣深高铁": {"design_speed_kmh": 350, "operating_speed_kmh": 350, "track_type": "无砟"},
+    "宁蓉线": {"design_speed_kmh": "160–250", "operating_speed_kmh": "160–250", "track_type": "混合"},
+    "徐兰高铁": {"design_speed_kmh": 350, "operating_speed_kmh": "300–350", "track_type": "无砟"},
+    "陇海线": {"design_speed_kmh": 200, "operating_speed_kmh": "160–200", "track_type": "有砟"},
+    "西成高铁": {"design_speed_kmh": 250, "operating_speed_kmh": 250, "track_type": "无砟"},
+    "成渝高铁": {"design_speed_kmh": 350, "operating_speed_kmh": 350, "track_type": "无砟"},
+    "渝贵线": {"design_speed_kmh": 200, "operating_speed_kmh": 200, "track_type": "有砟"},
+    "贵广高铁": {"design_speed_kmh": 300, "operating_speed_kmh": 300, "track_type": "无砟"},
+    "京哈高铁": {"design_speed_kmh": 350, "operating_speed_kmh": "300–350", "track_type": "无砟"},
+    "哈大高铁": {"design_speed_kmh": 350, "operating_speed_kmh": "300–350", "track_type": "无砟"},
+    "济青高铁": {"design_speed_kmh": 350, "operating_speed_kmh": 350, "track_type": "无砟"},
+    "青荣城际": {"design_speed_kmh": 250, "operating_speed_kmh": 250, "track_type": "无砟"},
+    "中老铁路(昆磨/磨万)": {"design_speed_kmh": "160–200", "operating_speed_kmh": "160–200", "track_type": "混合"},
+}
+
+
+def line_metadata(name: str) -> dict:
+    """返回线路级参考属性；未知字段保留 None，避免把整线参考误作本区段实测。"""
+    meta = LINE_META.get(name) or {}
+    return {
+        "design_speed_kmh": meta.get("design_speed_kmh"),
+        "operating_speed_kmh": meta.get("operating_speed_kmh"),
+        "track_type": meta.get("track_type"),
+    }
+
+
 # 跨线直跳防误判表：当相邻两停站之间没有经停中间站且存在多条截然不同的通道时，
 # 即使单条线碰巧也连通两端，仍需标明多通道候选而非绝对确定。
 AMBIGUOUS_NONSTOP_PAIRS: dict[frozenset[str], tuple[str, ...]] = {
@@ -651,7 +706,10 @@ def infer_leg_lines(
         ):
             segments[-1]["to"] = h["to"]
         else:
-            segments.append(dict(h))
+            seg = dict(h)
+            if seg["certain"]:
+                seg["line_meta"] = line_metadata(seg["lines"][0])
+            segments.append(seg)
 
     if not any(seg["lines"] for seg in segments):
         return None
@@ -689,6 +747,29 @@ def infer_leg_lines(
     }
 
 
+def attach_schedule_speed(result: dict | None, km, duration_min) -> dict | None:
+    """为整段均确定的线路附加官方里程/时刻表均速；候选或异常数据不附加。"""
+    if not result or not result.get("certain"):
+        return result
+    try:
+        distance = float(km)
+        minutes = float(duration_min)
+    except (TypeError, ValueError):
+        return result
+    if distance <= 0 or minutes <= 0:
+        return result
+    avg = distance * 60.0 / minutes
+    if avg > 420:
+        return result
+    result["schedule_speed"] = {
+        "distance_km": round(distance, 1),
+        "duration_min": int(minutes) if minutes.is_integer() else round(minutes, 1),
+        "avg_kmh": round(avg, 1),
+        "source": "station_trains.distance + timetable",
+    }
+    return result
+
+
 def infer_timetable_hops(
     stops: list[dict],
     train_code: str = "",
@@ -710,5 +791,6 @@ def infer_timetable_hops(
                 "lines": lines,
                 "certain": certain,
                 "label": lines[0] if certain else ("/".join(lines) + "?"),
+                "line_meta": line_metadata(lines[0]) if certain else None,
             })
     return out

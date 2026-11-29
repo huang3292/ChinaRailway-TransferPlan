@@ -1,6 +1,7 @@
 """解析 12306 各接口的原始返回，格式与官方 API 完全一致。"""
 import json
 import re
+from datetime import date
 
 # leftTicket 竖线分隔字段索引（2026-11 实测）
 LT = {
@@ -405,6 +406,9 @@ def parse_train_stops(payload: dict, ctx: dict, name2code: dict) -> list[dict]:
 def parse_station_screen(payload: dict, ctx: dict) -> list[dict]:
     data = payload.get("data")
     if not isinstance(data, list):
+        msg = str(payload.get("errorMsg") or payload.get("messages") or "")
+        if any(k in msg for k in ("无数据", "暂无", "不存在")):
+            return []
         raise ValueError("车站大屏返回应为 data 数组")
     out = []
     for t in data:
@@ -442,16 +446,25 @@ def parse_station_screen(payload: dict, ctx: dict) -> list[dict]:
 
 
 def running_fig_allows(fig: str | None, query_date: str) -> bool | None:
-    """根据大屏 running_fig（如 '20260126#1#1#20261124'）判断有效期，不匹配时返回 None。"""
+    """按始发日解析 running_fig：起始日#开行位掩码#周期天数#截止日。"""
     if not fig or not query_date:
         return None
-    m = re.fullmatch(r"(\d{8})#[^#]*#[^#]*#(\d{8})", str(fig).strip())
+    m = re.fullmatch(r"(\d{8})#(\d+)#(\d+)#(\d{8})", str(fig).strip())
     if not m:
         return None
-    qd = query_date.replace("-", "")
-    if len(qd) != 8 or not qd.isdigit():
+    try:
+        start = date(int(m.group(1)[:4]), int(m.group(1)[4:6]), int(m.group(1)[6:]))
+        end = date(int(m.group(4)[:4]), int(m.group(4)[4:6]), int(m.group(4)[6:]))
+        qd = date.fromisoformat(str(query_date)[:10])
+    except ValueError:
         return None
-    return m.group(1) <= qd <= m.group(2)
+    mask, step = int(m.group(2)), int(m.group(3))
+    if mask <= 0 or step <= 0 or step > 3660:
+        return None
+    if not start <= qd <= end:
+        return False
+    # 第二段是周期内开行位掩码，第三段是周期天数；长途车必须按始发日而非中间站查询日判断。
+    return bool((mask >> ((qd - start).days % step)) & 1)
 
 
 def detect_type(text: str) -> str:

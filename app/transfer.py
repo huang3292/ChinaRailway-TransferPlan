@@ -25,6 +25,10 @@ from datetime import date, datetime, timedelta
 
 from . import china_geo, db, fare, geo, parsers, rail_lines
 
+DEFAULT_MIN_WAIT = 5
+DEFAULT_MAX_WAIT = 600
+EXTREME_TRANSFER_MIN = 20
+
 _CACHE_LOCK = threading.Lock()
 _BUILD_LOCK = threading.Lock()
 _MEM_CACHE: dict | None = None
@@ -534,6 +538,7 @@ def _enrich(leg: dict, train_no: str, fno, tno, ftc, ttc, dep_date: str,
         stop_names=seq_stops,
     )
     if rl:
+        rail_lines.attach_schedule_speed(rl, km, duration_min)
         leg["rail_lines"] = rl
 
     if "prices" not in leg and code:
@@ -792,6 +797,10 @@ def _leg_min_price(leg: dict) -> float | None:
     return None
 
 
+def _plan_not_running(p: dict) -> bool:
+    return any(l.get("service_check") == "not_running" for l in p.get("legs") or [])
+
+
 def _legs_cost(legs: list[dict]) -> tuple[float | None, bool]:
     """计算多程累计最低参考价，返回 (总价, 是否全部已知)。"""
     total = 0.0
@@ -845,8 +854,12 @@ def _dominates(k_legs: int, k_start: int, k_arr: int, k_hubs: tuple,
                k_passed: frozenset | set | None = None,
                k_closed: frozenset | set | None = None,
                p_passed: frozenset | set | None = None,
-               p_closed: frozenset | set | None = None) -> bool:
+               p_closed: frozenset | set | None = None,
+               k_not_running: bool = False,
+               p_not_running: bool = False) -> bool:
     """同级同枢纽支配判定：价格更低、换乘更稳妥、或路径已访问站/城集合未严格包络时不剪除。"""
+    if k_not_running != p_not_running:
+        return False
     if k_legs > p_legs or k_start < p_start or k_arr > p_arr:
         return False
     if k_hubs != p_hubs:
@@ -1172,11 +1185,32 @@ def _add_prune(stats: dict | None, key: str, delta: int = 1):
         stats[key] = stats.get(key, 0) + delta
 
 
-def _fig_valid(t: dict, query_date: str) -> bool:
+def _select_running_figs(instances: dict[int, set[str]] | set[str] | None, service_date: str) -> set[str]:
+    if not instances:
+        return set()
+    if isinstance(instances, set):
+        figs = instances
+    else:
+        target = (_date_min(service_date) or 0) // 1440
+        eligible = [d for d in instances if d <= target]
+        day = max(eligible) if eligible else min(instances)
+        figs = instances[day]
+
+    def _bounds(fig):
+        m = re.fullmatch(r"(\d{8})#\d+#\d+#(\d{8})", str(fig))
+        return (m.group(1), m.group(2)) if m else ("", "")
+
+    target_s = service_date.replace("-", "")
+    started = [f for f in figs if _bounds(f)[0] and _bounds(f)[0] <= target_s]
+    selected = max(started, key=_bounds) if started else min(figs, key=_bounds)
+    return {selected}
+
+
+def _fig_valid(t: dict, service_date: str) -> bool:
     figs = t.get("running_figs")
     if not figs:
         return True
-    checks = [parsers.running_fig_allows(f, query_date) for f in figs]
+    checks = [parsers.running_fig_allows(f, service_date) for f in figs]
     known = [c for c in checks if c is not None]
     if known and not any(known):
         return False
@@ -1186,8 +1220,13 @@ def _fig_valid(t: dict, query_date: str) -> bool:
 def _search_screen(trains, fkeys, tkeys, day_min, query_date, min_wait, max_wait,
                    prices, seats, cal, sno, cities, cross_extra=60, cancel_event=None,
                    prune_cfg=None, prune_stats=None, sub_cb=None, need_transfers=True,
-                   geo_index=None, cross_cfg=None, truncation_out=None, tk_aux=None):
+                   geo_index=None, cross_cfg=None, truncation_out=None, tk_aux=None,
+                   empty_screen_days=None):
     prune_cfg = prune_cfg or {}
+    empty_screen_days = empty_screen_days or set()
+
+    def _screen_empty(tc, day):
+        return bool(tc and (tc, day) in empty_screen_days)
     hub_tokens = prune_cfg.get("hub_tokens") or []
     allow_cross = prune_cfg.get("allow_cross_station", True)
     max_total_min = prune_cfg.get("max_total_min", 2880)
@@ -1219,10 +1258,13 @@ def _search_screen(trains, fkeys, tkeys, day_min, query_date, min_wait, max_wait
 
     def leg(tn, t, a, b, shift):
         dep_date = _fmt_epoch(a["dep"] + shift)[:10]
+        arr_date = _fmt_epoch(b["arr"] + shift)[:10]
+        start_dep = t["obs"].get(t["start_key"], {}).get("dep")
+        service_date = _fmt_epoch(start_dep + shift)[:10] if start_dep is not None else dep_date
         km = None
         if a.get("dist") is not None and b.get("dist") is not None and b["dist"] > a["dist"]:
             km = b["dist"] - a["dist"]
-        return _enrich({
+        out = _enrich({
             "train": a.get("code") or t["code"], "train_no": tn[0],
             "from": a.get("name") or "", "to": b.get("name") or "",
             "from_telecode": a.get("telecode"), "to_telecode": b.get("telecode"),
@@ -1231,6 +1273,14 @@ def _search_screen(trains, fkeys, tkeys, day_min, query_date, min_wait, max_wait
         }, tn[0], a.get("no"), b.get("no"), a.get("telecode"), b.get("telecode"), dep_date, prices, seats,
             code=a.get("code") or t["code"], km=km, duration_min=b["arr"] - a["dep"], cal=cal, sno=sno,
             dep_hm=_hm_of(a["dep"]), arr_hm=_hm_of(b["arr"]), tk_aux=tk_aux, style_map=style_map)
+        if ("seats" not in out and (shift != 0 or a.get("bridged") or b.get("bridged"))
+                and (not _fig_valid(t, service_date)
+                     or _screen_empty(a.get("telecode"), dep_date)
+                     or _screen_empty(b.get("telecode"), arr_date))):
+            out["service_check"] = "not_running"
+            out["service_note"] = "运行图或当日大屏显示该车当日不开行"
+            out["service_date"] = service_date
+        return out
 
     direct, transfers = [], []
     sorted_fkeys = sorted(fkeys)
@@ -1250,16 +1300,18 @@ def _search_screen(trains, fkeys, tkeys, day_min, query_date, min_wait, max_wait
                     seen_phys.add(phys)
                     fo_cands.append((o, 0))
         if not fo_cands:
-            # 无当日数据：取最近爬取的班次，按每日开行假设平移到查询日期
-            if tn[0] in exact or not _fig_valid(t, query_date):
+            # 无当日数据：取最近爬取的班次平移到查询日期，但必须按平移后的始发日校验完整运行图周期。
+            if tn[0] in exact:
                 continue
+            start_dep = t["obs"].get(t["start_key"], {}).get("dep")
             for k in sorted_fkeys:
                 o = t["obs"].get(k)
                 if o and "dep" in o:
+                    shift = day_min - (o["dep"] // 1440) * 1440
                     phys = (o.get("telecode") or o.get("name"), o["dep"])
                     if phys not in seen_phys:
                         seen_phys.add(phys)
-                        fo_cands.append((o, day_min - (o["dep"] // 1440) * 1440))
+                        fo_cands.append((o, shift))
         a_emu = parsers.is_emu_style(style_map.get(tn[0]))
         for fo, shift in fo_cands:
             a_code = fo.get("code") or t["code"]
@@ -1337,9 +1389,6 @@ def _search_screen(trains, fkeys, tkeys, day_min, query_date, min_wait, max_wait
                         n = (a_arr_s + eff_min - bs["dep"] + 1439) // 1440
                         wait = bs["dep"] + n * 1440 - a_arr_s
                         if wait > max_wait:
-                            continue
-                        b_dep_date = _fmt_epoch(bs["dep"] + n * 1440)[:10]
-                        if n != 0 and not _fig_valid(b, b_dep_date):
                             continue
                         b_dep = bs["dep"] + n * 1440
                         for tk2, bt in to_obs.get(bn, ()):
@@ -1526,7 +1575,7 @@ def _search_timetable(trains, fkeys, tkeys, base, min_wait, max_wait, prices, se
                       cross_extra=60, cancel_event=None, prune_cfg=None, prune_stats=None,
                       sub_cb=None, sub_cap: int = 100, real_tk=None, n2c=None, init_best_min=None,
                       need_transfers=True, geo_index=None, cross_cfg=None, truncation_out=None,
-                      tk_aux=None):
+                      tk_aux=None, fig_by_no=None, fig_by_code=None, empty_screen_days=None):
     prune_cfg = prune_cfg or {}
     hub_tokens = prune_cfg.get("hub_tokens") or []
     allow_cross = prune_cfg.get("allow_cross_station", True)
@@ -1551,6 +1600,34 @@ def _search_timetable(trains, fkeys, tkeys, base, min_wait, max_wait, prices, se
     style_map = _style_map()
     city_of, _, tele_of = cities
     name_of = {tc: nm for nm, tc in tele_of.items()}
+    fig_by_no = fig_by_no or {}
+    fig_by_code = fig_by_code or {}
+    empty_screen_days = empty_screen_days or set()
+
+    def _screen_empty(tc: str | None, day: str) -> bool:
+        return bool(tc and (tc, day) in empty_screen_days)
+
+    def _timetable_fig_valid(T, dep_min: int, board_dep: int) -> bool:
+        # 时刻表按查询日平移，running_fig 按始发日生效；整段平移量必须保留上车站自身的跨天数。
+        shift = dep_min - board_dep
+        start_offset = (T.stops[0]["dep"] if T.stops else 0) + shift
+        service_date = _fmt(base, start_offset)[:10]
+        figs = _select_running_figs(fig_by_no.get(T.train_no) or fig_by_code.get((T.code or "").upper()),
+                                    service_date)
+        if not figs:
+            return True
+        checks = [parsers.running_fig_allows(f, service_date) for f in figs]
+        known = [c for c in checks if c is not None]
+        return not known or any(known)
+
+    def _timetable_leg_not_running(T, i: int, j: int, shift: int) -> bool:
+        a, b = T.stops[i], T.stops[j]
+        dep_min = a["dep"] + shift
+        dep_date, arr_date = _fmt(base, dep_min)[:10], _fmt(base, b["arr"] + shift)[:10]
+        from_tc = a["telecode"] or n2c.get(a["station_name"])
+        to_tc = b["telecode"] or n2c.get(b["station_name"])
+        return (_screen_empty(from_tc, dep_date) or _screen_empty(to_tc, arr_date)
+                or not _timetable_fig_valid(T, dep_min, a["dep"]))
 
     def _leg_conflict_raw(train_no, a, b, dep_date_str, code: str = ""):
         if not real_tk:
@@ -1624,17 +1701,23 @@ def _search_timetable(trains, fkeys, tkeys, base, min_wait, max_wait, prices, se
 
     def leg(t, i, j, shift):
         a, b = t.stops[i], t.stops[j]
-        return _enrich({
+        dep_min = a["dep"] + shift
+        dep_date = _fmt(base, dep_min)[:10]
+        out = _enrich({
             "train": t.code, "train_no": t.train_no,
             "from": a["station_name"], "to": b["station_name"],
             "from_telecode": a["telecode"], "to_telecode": b["telecode"],
-            "depart": _fmt(base, a["dep"] + shift), "arrive": _fmt(base, b["arr"] + shift),
+            "depart": _fmt(base, dep_min), "arrive": _fmt(base, b["arr"] + shift),
             "duration_min": b["arr"] - a["dep"],
         }, t.train_no, a["station_no"], b["station_no"], a["telecode"], b["telecode"],
-            _fmt(base, a["dep"] + shift)[:10], prices, seats,
+            dep_date, prices, seats,
             code=t.code, duration_min=b["arr"] - a["dep"], cal=cal, sno=sno,
             dep_hm=_hm_of(a["dep"]), arr_hm=_hm_of(b["arr"]), tk_aux=tk_aux, style_map=style_map,
             stop_names=[s["station_name"] for s in t.stops[i : j + 1]])
+        if "seats" not in out and _timetable_leg_not_running(t, i, j, shift):
+            out["service_check"] = "not_running"
+            out["service_note"] = "运行图或当日大屏显示该车当日不开行"
+        return out
 
     # 先算时刻表直达，立即得到最优直达用时用于绕行剪枝上界
     direct = []
@@ -1644,7 +1727,8 @@ def _search_timetable(trains, fkeys, tkeys, base, min_wait, max_wait, prices, se
             continue
         for i in fi:
             shift_a = -(A.stops[i]["dep"] // 1440) * 1440
-            dep_date_a = _fmt(base, A.stops[i]["dep"] + shift_a)[:10]
+            dep_min_a = A.stops[i]["dep"] + shift_a
+            dep_date_a = _fmt(base, dep_min_a)[:10]
             for j in tj:
                 if j > i:
                     dur = A.stops[j]["arr"] - A.stops[i]["dep"]
@@ -1780,7 +1864,8 @@ def _search_timetable(trains, fkeys, tkeys, base, min_wait, max_wait, prices, se
                         if wait > max_wait:
                             continue
                         b_shift = n * 1440
-                        b_dep_date = _fmt(base, dep_base + b_shift)[:10] if real_tk else ""
+                        b_dep_min = dep_base + b_shift
+                        b_dep_date = _fmt(base, b_dep_min)[:10]
 
                         # 从 k+1 到最后一个目标站单次前向扫描：O(L) 判定折返/同城折返/超时
                         left_dk_city = False
@@ -1881,12 +1966,15 @@ def _search_timetable(trains, fkeys, tkeys, base, min_wait, max_wait, prices, se
                 p_hubs = ((sa2["telecode"] or t_sname or "", bool(same)),)
                 p_same = 1 if same else 0
                 p_buf = wait if same else wait - em["extra_min"]
+                p_not_running = (_timetable_leg_not_running(A, i, s_idx, _sa)
+                                 or _timetable_leg_not_running(B, k, y, _sb))
                 if any(
                     _dominates(
                         2, k_it["start"], k_it["arr"], k_it["hubs"],
                         k_it["same"], k_it["buf"], k_it["cost"], k_it["tier"],
                         2, p_start, p_arr, p_hubs,
                         p_same, p_buf, p_cost, p_tier,
+                        k_not_running=k_it["not_running"], p_not_running=p_not_running,
                     )
                     for k_it in accepted
                 ):
@@ -1895,6 +1983,7 @@ def _search_timetable(trains, fkeys, tkeys, base, min_wait, max_wait, prices, se
                 accepted.append({
                     "rt": rt, "start": p_start, "arr": p_arr, "hubs": p_hubs,
                     "same": p_same, "buf": p_buf, "cost": p_cost, "tier": p_tier,
+                    "not_running": p_not_running,
                 })
             kept.extend(x["rt"] for x in accepted)
         raw_transfers = kept
@@ -2433,7 +2522,8 @@ def _search_multi(services, fkeys, tkeys, base_min, min_wait, max_wait, max_legs
                   init_sub_cb=None, depth_sub_cb=None,
                   geo_index=None, cross_cfg=None, truncation_out=None,
                   result_limit: int = 0, total_out: list | None = None,
-                  tree_ctrl: TreePruneController | None = None, tk_aux=None) -> list[dict]:
+                  tree_ctrl: TreePruneController | None = None, tk_aux=None,
+                  fig_by_no=None, fig_by_code=None, empty_screen_days=None) -> list[dict]:
     """BFS 多程换乘，返回 3..max_legs 程的换乘方案（反向可达时间下界剪枝 + 二分时间窗 + Top-K 延迟丰富化 + 交互分支树）。"""
     if max_legs < 3:
         if total_out is not None:
@@ -2467,6 +2557,32 @@ def _search_multi(services, fkeys, tkeys, base_min, min_wait, max_wait, max_legs
     city_of, _, tele_of = cities
     name_of = {tc: nm for nm, tc in tele_of.items()}
     seats_keys = set(seats)
+    fig_by_no = fig_by_no or {}
+    fig_by_code = fig_by_code or {}
+    empty_screen_days = empty_screen_days or set()
+
+    def _multi_leg_not_running(sv, i: int, j: int, n_shift: int) -> bool:
+        stops = sv["stops"]
+        a, b = stops[i], stops[j]
+        dep_epoch = base_min + a["dep"] + n_shift * 1440
+        arr_epoch = base_min + b["arr"] + n_shift * 1440
+        dep_date, arr_date = _fmt_epoch(dep_epoch)[:10], _fmt_epoch(arr_epoch)[:10]
+        from_tc = a.get("telecode") or n2c.get(a.get("name"))
+        to_tc = b.get("telecode") or n2c.get(b.get("name"))
+        if (from_tc, dep_date) in empty_screen_days or (to_tc, arr_date) in empty_screen_days:
+            return True
+        first_dep = stops[0]["dep"] if stops else 0
+        start_epoch = base_min + first_dep + n_shift * 1440
+        service_date = _fmt_epoch(start_epoch)[:10]
+        figs = _select_running_figs(
+            fig_by_no.get(sv["train_no"]) or fig_by_code.get((sv.get("code") or "").upper()),
+            service_date,
+        )
+        if not figs:
+            return False
+        checks = [parsers.running_fig_allows(f, service_date) for f in figs]
+        known = [c for c in checks if c is not None]
+        return bool(known and not any(known))
 
     allow_provs = set(prune_cfg.get("allow_provs") or ())
     exc_provs = set(prune_cfg.get("exc_provs") or ())
@@ -2703,7 +2819,7 @@ def _search_multi(services, fkeys, tkeys, base_min, min_wait, max_wait, max_legs
         dep = base_min + a["dep"] + n_shift * 1440
         arr = base_min + b["arr"] + n_shift * 1440
         dep_date = _fmt_epoch(dep)[:10]
-        return _enrich({
+        out = _enrich({
             "train": sv["code"], "train_no": sv["train_no"],
             "from": a["name"], "to": b["name"],
             "from_telecode": a["telecode"], "to_telecode": b["telecode"],
@@ -2714,6 +2830,13 @@ def _search_multi(services, fkeys, tkeys, base_min, min_wait, max_wait, max_legs
             duration_min=b["arr"] - a["dep"], cal=cal, sno=sno,
             dep_hm=_hm_of(a["dep"]), arr_hm=_hm_of(b["arr"]), tk_aux=tk_aux, style_map=style_map,
             stop_names=[s["name"] for s in sv["stops"][i : j + 1]])
+        if "seats" not in out and _multi_leg_not_running(sv, i, j, n_shift):
+            out["service_check"] = "not_running"
+            out["service_note"] = "运行图或当日大屏显示该车当日不开行"
+        return out
+
+    def refs_not_running(refs) -> bool:
+        return any(_multi_leg_not_running(allowed_sv[si], i, j, n) for si, i, j, n in refs)
 
     est_cache = {}
     seg_cost_cache = {}
@@ -3051,6 +3174,7 @@ def _search_multi(services, fkeys, tkeys, base_min, min_wait, max_wait, max_legs
                 "leg_refs": ((si, i, j, n0),), "tr_refs": (),
                 "start": dep0, "has_seats": has_seat_raw(sv, st, b, dep0),
                 "cost": c0, "cost_known": c0_known, "tier": sv_tier,
+                "not_running": _multi_leg_not_running(sv, i, j, n0),
                 "hubs": (), "same_cnt": 0, "min_buf": 999999,
             }
             if bounded:
@@ -3060,15 +3184,16 @@ def _search_multi(services, fkeys, tkeys, base_min, min_wait, max_wait, max_legs
                 buck[3] += 1
                 cnt = buck[3]
                 hs = 0 if st_obj["has_seats"] else 1
+                nr = 1 if st_obj["not_running"] else 0
                 elapsed0 = arr0 - dep0
                 if cnt <= frontier_k:
                     buck[2].append(st_obj)
                 elif cnt == frontier_k + 1:
                     buck[2] = None
-                buck[0].append(((hs, arr0, elapsed0), cnt, st_obj))
+                buck[0].append(((nr, hs, arr0, elapsed0), cnt, st_obj))
                 if len(buck[0]) > frontier_k:
                     buck[0].remove(max(buck[0]))
-                buck[1].append(((hs, c0, arr0, elapsed0), cnt, st_obj))
+                buck[1].append(((nr, hs, c0, arr0, elapsed0), cnt, st_obj))
                 if len(buck[1]) > frontier_k:
                     buck[1].remove(max(buck[1]))
             else:
@@ -3132,6 +3257,7 @@ def _search_multi(services, fkeys, tkeys, base_min, min_wait, max_wait, max_legs
                         k["cost"] if k["cost_known"] else None, k["tier"],
                         1, s["start"], s["arr"], (), 0, 999999, s_cost, s["tier"],
                         k["passed"], k["closed_cities"], s["passed"], s["closed_cities"],
+                        k_not_running=k["not_running"], p_not_running=s["not_running"],
                     )
                     for k in kept
                 ):
@@ -3452,6 +3578,7 @@ def _search_multi(services, fkeys, tkeys, base_min, min_wait, max_wait, max_legs
                                 "start": state["start"],
                                 "has_seats": state["has_seats"] and has_seat_raw(sv, st_i, b, dep),
                                 "cost": c_tot, "cost_known": c_known, "tier": c_tier,
+                                "not_running": state["not_running"] or _multi_leg_not_running(sv, i, j, n),
                                 "hubs": hubs, "same_cnt": same_cnt, "min_buf": min_buf,
                             }
                             if not bounded:
@@ -3463,16 +3590,17 @@ def _search_multi(services, fkeys, tkeys, base_min, min_wait, max_wait, max_legs
                             buck[3] += 1
                             cnt = buck[3]
                             hs = 0 if new_state["has_seats"] else 1
+                            nr = 1 if new_state["not_running"] else 0
                             elapsed = arr_j - new_state["start"]
                             if cnt <= frontier_k:
                                 buck[2].append(new_state)
                             elif cnt == frontier_k + 1:
                                 buck[2] = None
-                            fe = ((hs, arr_j, elapsed), cnt, new_state)
+                            fe = ((nr, hs, arr_j, elapsed), cnt, new_state)
                             buck[0].append(fe)
                             if len(buck[0]) > frontier_k:
                                 buck[0].remove(max(buck[0]))
-                            ce = ((hs, c_tot, arr_j, elapsed), cnt, new_state)
+                            ce = ((nr, hs, c_tot, arr_j, elapsed), cnt, new_state)
                             buck[1].append(ce)
                             if len(buck[1]) > frontier_k:
                                 buck[1].remove(max(buck[1]))
@@ -3519,6 +3647,7 @@ def _search_multi(services, fkeys, tkeys, base_min, min_wait, max_wait, max_legs
                                 len(s["leg_refs"]), s["start"], s["arr"], s["hubs"],
                                 s["same_cnt"], s["min_buf"], s_cost, s["tier"],
                                 k["passed"], k["closed_cities"], s["passed"], s["closed_cities"],
+                                k_not_running=k["not_running"], p_not_running=s["not_running"],
                             )
                             for k in kept
                         ):
@@ -3530,11 +3659,11 @@ def _search_multi(services, fkeys, tkeys, base_min, min_wait, max_wait, max_legs
                     # 束宽截断同时保留最快到达与最低费用双维度最优分支
                     by_fast = sorted(
                         range(len(bucket)),
-                        key=lambda idx: (0 if bucket[idx]["has_seats"] else 1, bucket[idx]["arr"], bucket[idx]["arr"] - bucket[idx]["start"]),
+                        key=lambda idx: (1 if bucket[idx]["not_running"] else 0, 0 if bucket[idx]["has_seats"] else 1, bucket[idx]["arr"], bucket[idx]["arr"] - bucket[idx]["start"]),
                     )
                     by_cheap = sorted(
                         range(len(bucket)),
-                        key=lambda idx: (0 if bucket[idx]["has_seats"] else 1, bucket[idx]["cost"], bucket[idx]["arr"], bucket[idx]["arr"] - bucket[idx]["start"]),
+                        key=lambda idx: (1 if bucket[idx]["not_running"] else 0, 0 if bucket[idx]["has_seats"] else 1, bucket[idx]["cost"], bucket[idx]["arr"], bucket[idx]["arr"] - bucket[idx]["start"]),
                     )
                     chosen, seen_idx = [], set()
                     fi = ci = 0
@@ -3646,19 +3775,21 @@ def _search_multi(services, fkeys, tkeys, base_min, min_wait, max_wait, max_legs
             groups.setdefault((fn, tn), []).append(item)
         kept_raw = []
         for grp in groups.values():
-            grp.sort(key=lambda it: (len(it[3]), it[2], -it[1]))
+            grp.sort(key=lambda it: (refs_not_running(it[3]), len(it[3]), it[2], -it[1]))
             acc = []
             for it in grp:
                 l_refs, tr_refs = it[3], it[4]
                 p_cost, p_known, p_tier = refs_cost_tier(l_refs)
                 p_hubs, p_same, p_buf = tr_meta(tr_refs)
                 pc = p_cost if p_known else None
+                p_not_running = refs_not_running(l_refs)
                 if any(
                     _dominates(
                         k["lc"], k["start"], k["arr"], k["hubs"],
                         k["same"], k["buf"], k["cost"], k["tier"],
                         len(l_refs), it[1], it[2], p_hubs,
                         p_same, p_buf, pc, p_tier,
+                        k_not_running=k["not_running"], p_not_running=p_not_running,
                     )
                     for k in acc
                 ):
@@ -3667,6 +3798,7 @@ def _search_multi(services, fkeys, tkeys, base_min, min_wait, max_wait, max_legs
                 acc.append({
                     "it": it, "lc": len(l_refs), "start": it[1], "arr": it[2],
                     "hubs": p_hubs, "same": p_same, "buf": p_buf, "cost": pc, "tier": p_tier,
+                    "not_running": p_not_running,
                 })
             kept_raw.extend(x["it"] for x in acc)
         final_raw = kept_raw
@@ -3677,7 +3809,7 @@ def _search_multi(services, fkeys, tkeys, base_min, min_wait, max_wait, max_legs
 
     if result_limit > 0 and multi_total > result_limit:
         keep_n = result_limit if not prune_dominated else min(multi_total, result_limit * 4)
-        final_raw = heapq.nsmallest(keep_n, final_raw, key=lambda it: it[0])
+        final_raw = heapq.nsmallest(keep_n, final_raw, key=lambda it: (refs_not_running(it[3]), it[0]))
 
     out = []
     for total, _st_ep, _arr_ep, l_refs, tr_refs in final_raw:
@@ -3720,6 +3852,109 @@ def _candidate_trains(fkeys: set[str], tkeys: set[str]) -> set[str]:
     ):
         out.add(tn)
     return out
+
+
+def _put_leg_distance(out: dict, conflicts: set, train_no: str, keys, distance) -> None:
+    if distance is None:
+        return
+    for key in keys:
+        if not key:
+            continue
+        idx = (train_no, key)
+        if idx in conflicts:
+            continue
+        prev = out.get(idx)
+        if prev is None:
+            out[idx] = distance
+        elif prev != distance:
+            # WHY: 同一车次同一站出现互相冲突的官方累计里程时，无法判断采用哪个开行实例，
+            # 宁可让均速缺省，也不用错误里程算出看似精确的速度。
+            out.pop(idx, None)
+            conflicts.add(idx)
+
+
+def _build_leg_distance_map(screen_all: dict) -> dict:
+    out, conflicts = {}, set()
+    for (tn, _run), t in screen_all.items():
+        for key, obs in t.get("obs", {}).items():
+            _put_leg_distance(out, conflicts, tn, (key, obs.get("telecode"), obs.get("name")), obs.get("dist"))
+    return out
+
+
+def load_leg_distances(train_nos) -> dict:
+    """批量加载车次累计里程，供 API 富化使用；冲突值按缺省处理。"""
+    tns = sorted({str(x) for x in (train_nos or ()) if x})
+    if not tns:
+        return {}
+    out, conflicts = {}, set()
+    for start in range(0, len(tns), 500):
+        batch = tns[start:start + 500]
+        ph = ",".join("?" * len(batch))
+        for tn, tc, name, dist in db.get_conn().execute(
+            f"SELECT train_no,station_telecode,station_name,distance FROM station_trains "
+            f"WHERE train_no IN ({ph}) AND distance IS NOT NULL ORDER BY id ASC",
+            tuple(batch),
+        ):
+            _put_leg_distance(out, conflicts, tn, (tc, name), dist)
+    return out
+
+
+def attach_leg_schedule_speed(leg: dict, distance_map: dict) -> None:
+    rl = leg.get("rail_lines")
+    if not rl or not rl.get("certain") or "schedule_speed" in rl:
+        return
+    for tn in (leg.get("live_train_no"), leg.get("train_no")):
+        if not tn:
+            continue
+        a = b = None
+        for key in (leg.get("from_telecode"), leg.get("from")):
+            if key and (tn, key) in distance_map:
+                a = distance_map[(tn, key)]
+                break
+        for key in (leg.get("to_telecode"), leg.get("to")):
+            if key and (tn, key) in distance_map:
+                b = distance_map[(tn, key)]
+                break
+        if a is not None and b is not None and b > a:
+            rail_lines.attach_schedule_speed(rl, b - a, leg.get("duration_min"))
+            return
+
+
+def attach_transfer_facilities(plans: list[dict]) -> None:
+    """把缓存中的官方设施清单状态附到换乘节点；该字段只提示，不参与搜索剪枝。"""
+    tcs = {
+        tr.get("telecode")
+        for p in plans
+        for tr in p.get("transfers") or []
+        if tr.get("telecode")
+    }
+    facility_map = db.transfer_facility_map(tcs)
+    for p in plans:
+        for tr in p.get("transfers") or []:
+            info = facility_map.get(tr.get("telecode"), {})
+            status = info.get("transfer_facility_status") or "unknown"
+            source = info.get("transfer_facility_source") or ""
+            wait = int(tr.get("wait_min") or 0)
+            tr["transfer_facility_status"] = status
+            tr["transfer_facility_source"] = source
+            tr["transfer_facility_checked_at"] = info.get("transfer_facility_checked_at") or ""
+            tr["transfer_facility_note"] = info.get("transfer_facility_note") or ""
+            if not tr.get("same"):
+                rec, text = "not_applicable", "异站换乘，不适用同站设施标注"
+            elif wait < EXTREME_TRANSFER_MIN and status == "listed":
+                rec, text = "caution", "官方标注中转换乘，但等待极短，仍请谨慎"
+            elif wait < EXTREME_TRANSFER_MIN:
+                rec = "not_recommended"
+                text = ("官方设施清单未标注中转换乘，极限换乘不推荐"
+                        if status == "not_listed" else "换乘设施状态未知，极限换乘不推荐")
+            elif status == "listed":
+                rec, text = "normal", "官方标注中转换乘"
+            elif status == "not_listed":
+                rec, text = "normal", "官方设施清单未标注中转换乘"
+            else:
+                rec, text = "normal", "换乘设施状态未知"
+            tr["transfer_recommendation"] = rec
+            tr["transfer_recommendation_text"] = text
 
 
 def _load_sno(target_date: str | None = None) -> dict:
@@ -3774,6 +4009,10 @@ def _build_graph_cache(ver: tuple, cancel_event=None, sub_cb=None) -> dict:
     )
     cal = fare.load_calibration()
     sno_base = _load_sno(None)
+    empty_screen_days = {
+        (r["station_telecode"], r["service_date"])
+        for r in db.rows("SELECT station_telecode,service_date FROM station_screen_coverage WHERE status='empty'")
+    }
     screen_all = _load_screen(None, cancel_event=cancel_event)
     tt_all = _load_trains(None, cancel_event=cancel_event, sub_cb=sub_cb)
     # 大屏按拍到该车次的车站分行，同一物理车次途中会改号（厦门北→兰州记作 Z126/Z127，
@@ -3802,6 +4041,17 @@ def _build_graph_cache(ver: tuple, cancel_event=None, sub_cb=None) -> dict:
 
     prov_of = _build_prov_map(cities, geo_index=geo_index)
     services_all = _load_services(screen_all, tt_all, cancel_event=cancel_event)
+    fig_by_no: dict[str, dict[int, set[str]]] = {}
+    fig_by_code: dict[str, dict[int, set[str]]] = {}
+    for run, t in screen_all.items():
+        figs = t.get("running_figs") or set()
+        if not figs:
+            continue
+        source_day = (t.get("sd_min") or 0) // 1440
+        fig_by_no.setdefault(run[0], {}).setdefault(source_day, set()).update(figs)
+        code = (t.get("code") or "").upper()
+        if code:
+            fig_by_code.setdefault(code, {}).setdefault(source_day, set()).update(figs)
     return {
         "version": ver,
         "n2c": n2c,
@@ -3811,10 +4061,14 @@ def _build_graph_cache(ver: tuple, cancel_event=None, sub_cb=None) -> dict:
         "cal": cal,
         "sno_base": sno_base,
         "screen_all": screen_all,
+        "leg_distances": _build_leg_distance_map(screen_all),
         "screen_key_to_tn": screen_key_to_tn,
         "tt_all": tt_all,
         "tt_key_to_tn": tt_key_to_tn,
         "services_all": services_all,
+        "fig_by_no": fig_by_no,
+        "fig_by_code": fig_by_code,
+        "empty_screen_days": empty_screen_days,
     }
 
 
@@ -3877,7 +4131,7 @@ def _get_date_cache(ver: tuple, target_date: str, sno_base: dict) -> dict:
 
 
 def search(from_q: str, to_q: str, date: str,
-           min_wait: int = 30, max_wait: int = 360, limit: int = 0,
+           min_wait: int = DEFAULT_MIN_WAIT, max_wait: int = DEFAULT_MAX_WAIT, limit: int = 0,
            max_legs: int = 2, expand_city: bool = True,
            cross_extra: int = 60, frontier_k: int | None = None,
            prune_level: str = "balanced",
@@ -4062,12 +4316,14 @@ def search(from_q: str, to_q: str, date: str,
                             cancel_event=cancel_event, prune_cfg=prune_cfg, prune_stats=prune_stats,
                             sub_cb=sub_step, need_transfers=need_transfers,
                             geo_index=geo_index, cross_cfg=cross_cfg, truncation_out=truncation_flag,
-                            tk_aux=tk_aux)
+                            tk_aux=tk_aux, empty_screen_days=g["empty_screen_days"])
 
     style_map = _style_map()
 
     def _assumed_conflict(p) -> bool:
         """推算方案（无当日真实数据平移而来）若与实际余票冲突，则以实际余票为准剔除。"""
+        if any(l.get("service_check") == "not_running" for l in p.get("legs") or []):
+            return False
         if not p.get("date_assumed") or not real_tk:
             return False
         for l in p["legs"]:
@@ -4100,10 +4356,12 @@ def search(from_q: str, to_q: str, date: str,
                                real_tk=real_tk, n2c=n2c, init_best_min=init_best_min,
                                need_transfers=need_transfers,
                                geo_index=geo_index, cross_cfg=cross_cfg, truncation_out=truncation_flag,
-                               tk_aux=tk_aux)
+                               tk_aux=tk_aux, fig_by_no=g["fig_by_no"], fig_by_code=g["fig_by_code"],
+                               empty_screen_days=g["empty_screen_days"])
 
     def rank(p):
-        return (0 if any("prices" in l for l in p["legs"]) else 1,
+        return (1 if _plan_not_running(p) else 0,
+                0 if any("prices" in l for l in p["legs"]) else 1,
                 1 if p.get("date_assumed") else 0)
 
     def _canon_tn(l: dict) -> str:
@@ -4208,6 +4466,8 @@ def search(from_q: str, to_q: str, date: str,
             geo_index=geo_index, cross_cfg=cross_cfg, truncation_out=truncation_flag,
             result_limit=limit, total_out=multi_total_box,
             tree_ctrl=tree_ctrl, tk_aux=tk_aux,
+            fig_by_no=g["fig_by_no"], fig_by_code=g["fig_by_code"],
+            empty_screen_days=g["empty_screen_days"],
         )
         extra_multi_unreturned = max(0, multi_total_box[0] - len(multi_res))
         transfers.extend(multi_res)
@@ -4307,6 +4567,7 @@ def search(from_q: str, to_q: str, date: str,
         kept_t = []
         for grp in groups.values():
             grp.sort(key=lambda p: (
+                _plan_not_running(p),
                 len(p["legs"]),
                 _epoch(p["legs"][-1]["arrive"]),
                 -_epoch(p["legs"][0]["depart"]),
@@ -4321,12 +4582,14 @@ def search(from_q: str, to_q: str, date: str,
                 p_same, p_buf = _transfer_safety(p_trs, cross_extra)
                 p_cost, _ = _legs_cost(p["legs"])
                 p_tier = _train_tier(p["legs"], style_map=style_map)
+                p_not_running = _plan_not_running(p)
                 if any(
                     _dominates(
                         k["legs_cnt"], k["start"], k["arr"], k["hubs"],
                         k["same"], k["buf"], k["cost"], k["tier"],
                         len(p["legs"]), p_start, p_arr, p_hubs,
                         p_same, p_buf, p_cost, p_tier,
+                        k_not_running=_plan_not_running(k["plan"]), p_not_running=p_not_running,
                     )
                     for k in accepted
                 ):
@@ -4339,8 +4602,8 @@ def search(from_q: str, to_q: str, date: str,
             kept_t.extend(x["plan"] for x in accepted)
         transfers = kept_t
 
-    direct.sort(key=lambda x: x["total_min"])
-    transfers.sort(key=lambda x: x["total_min"])
+    direct.sort(key=lambda x: (_plan_not_running(x), x["total_min"]))
+    transfers.sort(key=lambda x: (_plan_not_running(x), x["total_min"]))
     direct_total, transfers_total = len(direct), len(transfers) + extra_multi_unreturned
     if limit > 0:
         # limit 为直达与换乘的合计上限，直达优先占用额度（此前两者各自截断会翻倍返回）
@@ -4348,6 +4611,11 @@ def search(from_q: str, to_q: str, date: str,
         transfers = transfers[:max(0, limit - len(direct))]
 
     # 截断已前移到下面两处遍历之前：它们只扫真正返回的方案，否则 37 万条量级的枚举结果会被整体再扫两遍。
+    attach_transfer_facilities(transfers)
+    leg_distances = g.get("leg_distances") or {}
+    for p in direct + transfers:
+        for leg in p["legs"]:
+            attach_leg_schedule_speed(leg, leg_distances)
     cn_now_str = db.cn_now().strftime("%Y-%m-%d %H:%M")
     for p in direct + transfers:
         p["departed"] = any(l["depart"] <= cn_now_str for l in p["legs"])
@@ -4358,6 +4626,20 @@ def search(from_q: str, to_q: str, date: str,
             ups = [l["ticket_updated"] for l in p["legs"] if l.get("ticket_updated")]
             if ups:
                 p["ticket_updated"] = max(ups)
+        for leg in p["legs"]:
+            if leg.get("service_check") == "not_running":
+                p["has_not_running"] = True
+                continue
+            has_fig = bool(g["fig_by_no"].get(leg.get("train_no"))
+                           or g["fig_by_code"].get((leg.get("train") or "").upper()))
+            if "seats" in leg:
+                leg["service_check"] = "ticket"
+            elif not p.get("date_assumed"):
+                leg["service_check"] = "screen_exact"
+            elif has_fig:
+                leg["service_check"] = "running_fig"
+            else:
+                leg["service_check"] = "unknown"
 
     # 供前端本地后置过滤复用精确站名→城市映射与以“市”结尾的物理站清单（如“南平市”）
     city_of_map, _, tele_of_map = cities
@@ -4452,7 +4734,7 @@ def search(from_q: str, to_q: str, date: str,
             )
             + (" · [Top-25近邻已截断]" if radius_truncated else "")
             + (" · [含未验证坐标同城回退90m]" if cross_cfg["fallback_ungeocoded"] else "")
-            + " · 无当日数据时按最近日期与 running_fig 校验推算并剔除余票冲突车次"
+            + " · 无当日数据时按最近日期推算，按始发日+running_fig完整周期校验；不开行车次保留显示但不自动查票/查价"
         ),
         # 截断前的全量命中数：limit 生效时前端据此提示“另有 N 条未返回”，避免把上限误当总数
         "direct_total": direct_total,

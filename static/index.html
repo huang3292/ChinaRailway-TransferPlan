@@ -247,6 +247,7 @@ tr.rail-drawer-row td{padding:0 !important;background:#f7faff;border-bottom:1px 
 .merge-badge{display:inline-block;padding:1px 6px;border-radius:3px;font-size:11px;background:#eef5ff;color:#1d4ed8;border:1px solid #bfdbfe}
 .toolbar-note{margin-top:6px;font-size:12px;color:#475569;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .toolbar-warn{color:#b45309;background:#fffbeb;border:1px solid #fde68a;padding:3px 8px;border-radius:4px;font-size:12px}
+.disclaimer{margin:10px 16px 0;padding:8px 12px;border:1px solid #fde68a;border-radius:4px;background:#fffbeb;color:#92400e;font-size:12px;line-height:1.6}
 
 .ac{position:absolute;top:100%;left:0;right:0;background:#fff;border:1px solid #cbd5e1;border-radius:4px;max-height:260px;overflow:auto;z-index:30;display:none;box-shadow:0 6px 16px rgba(15,23,42,.12)}
 .ac .it{padding:6px 10px;cursor:pointer;font-size:13px;border-bottom:1px solid #f1f5f9;display:flex;justify-content:space-between;align-items:center;gap:8px}
@@ -438,13 +439,15 @@ button.drawer-btn .cnt{display:inline-block;background:var(--blue);color:#fff;bo
   <h1><img class="cr-logo" src="/static/logo.png" alt="中国铁路12306">智能中转</h1>
   <nav>
     <button data-tab="search" class="active">换乘搜索</button>
-    <button data-tab="geo">异站与地理</button>
+    <button data-tab="geo">异站与地理 <span class="kflag est">实验性</span></button>
     <button data-tab="crawl">爬取数据</button>
+    <button data-tab="screen">车站大屏</button>
     <button data-tab="import">导入数据</button>
     <button data-tab="browse">数据浏览</button>
     <button data-tab="display">显示设置</button>
   </nav>
 </header>
+<div class="disclaimer"><b>免责声明：</b>本工具为非官方第三方项目，与中国铁路及 12306 无隶属关系。车次、时刻、余票、票价、车站设施与换乘信息不保证实时、完整或准确；运行图、停站和换乘通道可能临时调整。换乘方案（尤其少于 20 分钟的极限换乘、异站换乘和地理估算）不构成出行保证，请以 12306 官方 App/网站及车站现场公告为准，并预留充足换乘时间。</div>
 <main>
 
 <!-- ============ 换乘搜索 ============ -->
@@ -546,7 +549,7 @@ button.drawer-btn .cnt{display:inline-block;background:var(--blue);color:#fff;bo
     <!-- 摘要条：左侧抽屉入口 + 右侧只读模式提示 & 可移除参数 chip -->
     <div class="summary-bar" id="s-summary-bar">
       <div class="drawer-toggles">
-        <button type="button" class="drawer-btn" id="s-drawer-cross-btn" data-drawer="cross">换乘与异站设置 <span class="cnt" id="s-cnt-cross" style="display:none"></span> ▾</button>
+        <button type="button" class="drawer-btn" id="s-drawer-cross-btn" data-drawer="cross">换乘与异站设置 <span class="kflag est">实验性</span> <span class="cnt" id="s-cnt-cross" style="display:none"></span> ▾</button>
         <button type="button" class="drawer-btn" id="s-drawer-filter-btn" data-drawer="filter">车次与时段筛选 <span class="cnt" id="s-cnt-filter" style="display:none"></span> ▾</button>
         <button type="button" class="drawer-btn" id="s-drawer-prune-btn" data-drawer="prune">剪枝参数 <span class="cnt" id="s-cnt-prune" style="display:none"></span> ▾</button>
         <button type="button" class="drawer-btn" id="s-drawer-prov-btn" data-drawer="prov">省份路线过滤 <span class="cnt" id="s-cnt-prov" style="display:none"></span> ▾</button>
@@ -560,9 +563,10 @@ button.drawer-btn .cnt{display:inline-block;background:var(--blue);color:#fff;bo
     <!-- 抽屉 1：换乘与异站设置（默认折叠） -->
     <div class="search-drawer" id="s-cross-drawer" style="display:none">
       <div class="search-drawer-hd">
-        <b>换乘方式与异站设置（物理距离 + 重轨邻近估算 + 自定义换乘组）</b>
+        <b>换乘方式与异站设置（物理距离 + 重轨邻近估算 + 自定义换乘组） <span class="kflag est">实验性</span></b>
         <span class="mono" id="s-cross-preview" style="color:var(--muted);font-size:11px">智能计价(R=20km)：分段线性基础加时 + 大站枢纽(+5m) - 双端重轨邻近估算减时，有效要求 ≥20m</span>
       </div>
+      <div class="toolbar-note"><span class="toolbar-warn">异站、地理、换乘组与站对规则均为实验性功能，结果不确保可用。</span></div>
       <div class="row">
         <div style="flex:1.6;min-width:250px">
           <label>换乘方式（桌面三态 / 移动端弹层单选）</label>
@@ -576,8 +580,8 @@ button.drawer-btn .cnt{display:inline-block;background:var(--blue);color:#fff;bo
             <span>▾</span>
           </button>
         </div>
-        <div class="narrow" id="s-min-wrap"><label for="s-min">最短换乘(分)</label><input id="s-min" type="number" min="0" max="1440" value="30"></div>
-        <div class="narrow" id="s-max-wrap"><label for="s-max">最长换乘(分)</label><input id="s-max" type="number" min="0" max="1440" value="360"></div>
+        <div class="narrow" id="s-min-wrap"><label for="s-min">最短换乘(分)</label><input id="s-min" type="number" min="0" max="1440" value="5"></div>
+        <div class="narrow" id="s-max-wrap"><label for="s-max">最长换乘(分)</label><input id="s-max" type="number" min="0" max="1440" value="600"></div>
       </div>
 
       <div id="s-cross-config-area" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border-light)">
@@ -796,6 +800,7 @@ button.drawer-btn .cnt{display:inline-block;background:var(--blue);color:#fff;bo
 
 <!-- ============ 异站与地理（独立页签） ============ -->
 <section class="tab" id="tab-geo">
+  <div class="toolbar-note"><span class="toolbar-warn">实验性功能：车站坐标、重轨邻近、异站换乘、自定义换乘组与站对规则不确保可用。</span></div>
   <div class="card" id="geo-card">
     <h3>车站地理坐标与重轨邻近（Overpass + Wikidata 合规采集）</h3>
     <div class="stats" id="g-stats"></div>
@@ -805,7 +810,10 @@ button.drawer-btn .cnt{display:inline-block;background:var(--blue);color:#fff;bo
       <div style="flex:0 0 auto"><button type="button" class="btn" id="g-crawl">断点续跑全量 (Overpass+Wikidata)</button></div>
       <div style="flex:0 0 auto"><button type="button" class="btn sec" id="g-reset-crawl">重置断点全量重抓</button></div>
       <div style="flex:0 0 auto"><button type="button" class="btn sec" id="g-audit">运行多维质检 + 重算城轨邻近</button></div>
+      <div style="flex:0 0 auto"><button type="button" class="btn sec" id="g-sync-facilities">同步缺失换乘设施</button></div>
+      <div style="flex:0 0 auto"><button type="button" class="btn sec" id="g-force-facilities" title="刷新全部官方状态，但保留人工覆盖">强制刷新官方状态</button></div>
       <div style="flex:0 0 auto"><button type="button" class="btn sec" id="g-cancel" style="display:none">停止地理抓取</button></div>
+      <div style="flex:0 0 auto"><button type="button" class="btn sec" id="g-facility-cancel" style="display:none">停止设施同步</button></div>
     </div>
     <div class="msg" id="g-msg"></div>
     <div class="prog" id="g-prog"><div></div></div>
@@ -826,11 +834,11 @@ button.drawer-btn .cnt{display:inline-block;background:var(--blue);color:#fff;bo
       <div style="flex:0"><label>&nbsp;</label><button type="button" class="btn sec" id="g-st-load">刷新列表</button></div>
     </div>
     <div class="scroll" id="g-st-table" style="margin-top:10px"></div>
-    <div class="hint" id="g-attrib">坐标与重轨站点源自 OpenStreetMap (ODbL) &amp; Wikidata (CC0)；批量流严禁调用 Nominatim，单站「Nominatim 点查」仅限人工逐站低频补盲（强制 ≥1.5s 间隔）。</div>
+    <div class="hint" id="g-attrib">坐标与重轨站点源自 OpenStreetMap (ODbL) &amp; Wikidata (CC0)；换乘设施来自 12306 官方小程序设施清单，仅表示“是否标注中转换乘”，未标注不代表一定不可换乘；批量流严禁调用 Nominatim，单站「Nominatim 点查」仅限人工逐站低频补盲（强制 ≥1.5s 间隔）。</div>
   </div>
 
   <div class="card" id="groups-card">
-    <h3>自定义换乘组（最多 30 站 / 支持全连通与枢纽星型）</h3>
+    <h3>自定义换乘组（最多 30 站 / 支持全连通与枢纽星型） <span class="kflag est">实验性</span></h3>
     <input type="hidden" id="grp-id" value="">
     <div class="row">
       <div style="flex:1.2"><label for="grp-name">组名</label><input id="grp-name" placeholder="如：长三角沪昆换乘组"></div>
@@ -845,14 +853,31 @@ button.drawer-btn .cnt{display:inline-block;background:var(--blue);color:#fff;bo
       <div class="narrow"><label for="grp-extra">默认加时(分)</label><input id="grp-extra" type="number" min="0" max="360" value="45"></div>
       <div style="flex:0 0 120px;padding-bottom:5px"><label class="chk-inline"><input type="checkbox" id="grp-def-on" checked> 默认搜索启用</label></div>
     </div>
-    <div class="row" style="margin-top:8px">
-      <div style="flex:1.1"><label for="grp-member-add">搜索添加成员站（自动补全）</label>
-        <div style="display:flex;gap:6px">
-          <div style="flex:1;position:relative"><input id="grp-member-add" class="station-ac" placeholder="输站名或电报码，如：上海虹桥"></div>
+    <div class="row" style="margin-top:8px;align-items:flex-start">
+      <div style="flex:1.2">
+        <label for="grp-member-add">添加成员站（五档选站）</label>
+        <div style="display:flex;gap:6px;align-items:flex-start;flex-wrap:wrap">
+          <select id="grp-member-mode" style="flex:0 0 150px;width:auto" title="与出发/到达地相同的五档选站口径">
+            <option value="single">① 仅该站</option>
+            <option value="name" selected>② 城市名站</option>
+            <option value="string">③ 城市+字样</option>
+            <option value="mixed">④ 混合多选</option>
+            <option value="all">⑤ 全市所有站</option>
+          </select>
+          <div id="grp-member-main-wrap" style="flex:1;min-width:150px;position:relative"><input id="grp-member-add" placeholder="城市或站名，如：上海"></div>
+          <div id="grp-member-str-wrap" style="display:none;flex:1;min-width:120px;position:relative"><input id="grp-member-str" placeholder="站名字样，如：虹桥"></div>
           <button type="button" class="btn sec" id="grp-member-add-btn" style="padding:6px 10px">加入</button>
         </div>
+        <div class="hint" id="grp-member-hint" style="margin-top:5px">② 城市名站：点击城市展开市内名站；④ 混合多选可连续点选车站或城市。</div>
       </div>
-      <div style="flex:1.6"><label for="grp-members">成员列表（电报码或站名，逗号分隔，2–30 个）</label><input id="grp-members" placeholder="如：AOH,SHH,SNH 或 上海虹桥,上海,上海南"></div>
+      <div style="flex:1.4">
+        <label>成员列表（鼠标点选，2–30 个）</label>
+        <div id="grp-members-box" class="od-chips-box" style="min-height:38px">
+          <span id="grp-members-chips" class="od-chips"></span>
+          <button type="button" id="grp-members-clr" class="od-chips-clr" style="display:none">清空</button>
+        </div>
+        <input type="hidden" id="grp-members">
+      </div>
     </div>
     <div class="row" style="margin-top:8px">
       <div style="flex:1"><label for="grp-note">备注（可选）</label><input id="grp-note" placeholder="说明"></div>
@@ -932,6 +957,48 @@ button.drawer-btn .cnt{display:inline-block;background:var(--blue);color:#fff;bo
     <pre class="logbox" id="w-log"></pre>
     <div class="hint">自动抓取两端车站大屏 → 车次时刻表 → 直达余票 → 票价合并入库；不勾选“完整导入”仅抓大屏与余票。</div>
   </div>
+  <div class="card" style="border-color:#bfd6f6;background:#f7faff">
+    <h3>省市范围全量爬取</h3>
+    <div class="row">
+      <div style="flex:0 0 130px"><label for="cs-scope">范围类型</label>
+        <select id="cs-scope"><option value="nationwide">全国</option><option value="province">省份</option><option value="city">城市</option><option value="custom">自定义</option></select></div>
+      <div style="flex:0 0 150px"><label for="cs-province">省份</label><select id="cs-province"><option value="">全部/不限</option></select></div>
+      <div style="flex:0 0 150px"><label for="cs-city">城市</label><select id="cs-city"><option value="">全部/不限</option></select></div>
+      <div style="flex:0 0 148px"><label for="cs-date">乘车日期</label><input id="cs-date" type="date"></div>
+      <div style="flex:0 0 150px"><label for="cs-phase">阶段</label><select id="cs-phase"><option value="all">站名表→大屏→时刻表</option><option value="screens">仅车站大屏</option><option value="timetables">仅补齐时刻表</option><option value="stations">仅更新站名表</option></select></div>
+    </div>
+    <div class="row od-row" style="margin-top:10px">
+      <div class="od-box">
+        <div class="od-hd">
+          <label for="cs-main">范围内五档选站</label>
+          <select id="cs-mode" class="od-mode" title="范围=省份/城市且查询词为空时，⑤全市所有站表示该范围全部车站；其它档按查询词精炼。">
+            <option value="all" selected>⑤ 全市所有站 / 范围全部</option>
+            <option value="single">① 仅该站</option>
+            <option value="name">② 城市名站</option>
+            <option value="string">③ 城市+字样</option>
+            <option value="mixed">④ 混合多选</option>
+          </select>
+        </div>
+        <div id="cs-inputs" class="od-inputs"><div class="od-ac-wrap"><input id="cs-main" placeholder="范围全部可留空；自定义可输入城市/车站"></div><div id="cs-str-wrap" class="od-str-wrap" style="display:none"><input id="cs-str" placeholder="站名字样，如：北"></div></div>
+        <div id="cs-chips-box" class="od-chips-box" style="display:none"><span id="cs-chips" class="od-chips"></span><div class="od-ac-wrap"><input id="cs-mix" class="od-mix-inp" placeholder="搜站名或城市点击累加…"></div><button type="button" id="cs-clr" class="od-chips-clr" style="display:none">清空</button></div>
+        <div id="cs-preview" class="od-preview"></div>
+      </div>
+    </div>
+    <div class="row" style="align-items:center">
+      <label class="chk-inline"><input type="checkbox" id="cs-refresh-stations" checked> 先同步站名表</label>
+      <label class="chk-inline"><input type="checkbox" id="cs-skip-db" checked> 跳过库内已有当日大屏</label>
+      <label class="chk-inline"><input type="checkbox" id="cs-retry"> 重试上次失败项</label>
+      <label class="chk-inline"><input type="checkbox" id="cs-force"> 强制重爬</label>
+      <button type="button" class="btn sec" id="cs-preview-btn">预览范围与请求量</button>
+      <button type="button" class="btn" id="cs-start">开始爬取</button>
+      <button type="button" class="btn sec" id="cs-cancel" style="display:none">停止任务</button>
+    </div>
+    <div class="hint">省份/城市范围先解析为电报码集合，再逐站请求；断点按范围指纹隔离。请求量 = 所选车站数 + 这些站大屏发现的去重车次数，已有时刻表会跳过。</div>
+    <div id="cs-summary" class="hint" style="margin:8px 0"></div>
+    <div class="row" style="align-items:center"><div class="msg" id="cs-msg" style="flex:1"></div></div>
+    <div class="prog" id="cs-prog"><div></div></div>
+    <pre class="logbox" id="cs-log"></pre>
+  </div>
   <div class="card">
     <h3>请求速率（限速）</h3>
     <div class="row">
@@ -977,6 +1044,46 @@ button.drawer-btn .cnt{display:inline-block;background:var(--blue);color:#fff;bo
     <div style="display:flex;gap:8px;align-items:center"><div class="msg" id="c-t-msg" style="flex:1"></div><button class="btn sec" id="c-t-cancel" style="display:none;margin-top:10px">停止任务</button></div>
     <div class="prog" id="c-t-prog"><div></div></div>
     <div class="scroll" id="c-t-table" style="margin-top:10px"></div>
+  </div>
+</section>
+
+<!-- ============ 车站大屏 ============ -->
+<section class="tab" id="tab-screen">
+  <div class="card">
+    <h3>车站大屏（独立查看 / 刷新）</h3>
+    <div class="row od-row">
+      <div class="od-box">
+        <div class="od-hd">
+          <label for="sc-main">车站范围</label>
+          <select id="sc-mode" class="od-mode" title="沿用查询余票五档选站；仅该站=单站，城市名站/城市+字样/混合多选/全市所有站均可批量查看。">
+            <option value="single">① 仅该站</option>
+            <option value="name" selected>② 城市名站</option>
+            <option value="string">③ 城市+字样</option>
+            <option value="mixed">④ 混合多选</option>
+            <option value="all">⑤ 全市所有站</option>
+          </select>
+        </div>
+        <div id="sc-inputs" class="od-inputs">
+          <div class="od-ac-wrap"><input id="sc-main" placeholder="城市或站名，如：厦门"></div>
+          <div id="sc-str-wrap" class="od-str-wrap" style="display:none"><input id="sc-str" placeholder="站名字样，如：北"></div>
+        </div>
+        <div id="sc-chips-box" class="od-chips-box" style="display:none">
+          <span id="sc-chips" class="od-chips"></span>
+          <div class="od-ac-wrap"><input id="sc-mix" class="od-mix-inp" placeholder="搜站名或城市点击累加…"></div>
+          <button type="button" id="sc-clr" class="od-chips-clr" style="display:none">清空</button>
+        </div>
+        <div id="sc-preview" class="od-preview"></div>
+      </div>
+      <div style="flex:0 0 148px"><label for="sc-date">乘车日期（默认明天）</label><input id="sc-date" type="date"></div>
+      <div style="flex:0;padding-top:26px"><button type="button" class="btn sec" id="sc-load">查看本地</button></div>
+      <div style="flex:0;padding-top:26px"><button type="button" class="btn" id="sc-refresh">从 12306 刷新</button></div>
+    </div>
+    <div class="hint">查看本地不联网；刷新会按所选车站串行请求大屏接口并覆盖该站该日旧记录。最多 50 站，请求间隔沿用全局限速。</div>
+    <div class="row" style="align-items:center"><div class="msg" id="sc-msg" style="flex:1"></div><button type="button" class="btn sec" id="sc-cancel" style="display:none">停止刷新</button></div>
+    <div class="prog" id="sc-prog"><div></div></div>
+    <pre class="logbox" id="sc-log"></pre>
+    <div id="sc-summary" class="hint" style="margin:8px 0"></div>
+    <div class="scroll" id="sc-table" style="margin-top:10px"></div>
   </div>
 </section>
 
@@ -1218,7 +1325,7 @@ function saveDisplayCfg(){try{localStorage.setItem(DISPLAY_STORAGE_KEY,JSON.stri
 // 日期默认为北京时间明天（后一天）；缓存清理基线维持北京时间今天避免误删当日数据
 const today=new Date(Date.now()+8*3600e3).toISOString().slice(0,10);
 const tomorrow=new Date(Date.now()+8*3600e3+86400e3).toISOString().slice(0,10);
-['s-date','c-date','c-t-date','w-date'].forEach(id=>{if($(id))$(id).value=tomorrow;});
+['s-date','c-date','c-t-date','w-date','sc-date','cs-date'].forEach(id=>{if($(id))$(id).value=tomorrow;});
 if($('b-clean-date'))$('b-clean-date').value=today;
 
 // 互换出发/到达快捷按钮（搜索页由 SearchODController 接管同步两端的模式/筛选/标签）
@@ -1234,7 +1341,7 @@ function switchTab(tabName){
   document.querySelectorAll('.tab').forEach(x=>x.classList.toggle('active',x.id==='tab-'+tabName));
   if(tabName==='search'){loadSearchCrossMeta();if(typeof updateStaleBanner==='function')updateStaleBanner();}
   if(tabName==='geo'){loadGeoAll();}
-  if(tabName==='crawl'){loadRate();}
+  if(tabName==='crawl'){loadRate();if(!crawlScopeMetaLoaded)loadCrawlScopeMeta($('cs-province').value);}
   if(tabName==='browse')loadStats();
   if(tabName==='display')renderDisplaySettings();
 }
@@ -1707,7 +1814,7 @@ function seatDetailEntries(l){
     return !redundantAlias;
   });
 
-  return filteredKeys.map(k=>{
+  const entries=filteredKeys.map(k=>{
     const lookupKeys=PRICE_SEAT_ALIASES[k]||[k];
     const matchSeatKey=lookupKeys.find(sk=>sk in seats);
     const rawSeat=matchSeatKey?seats[matchSeatKey]:undefined;
@@ -1731,6 +1838,18 @@ function seatDetailEntries(l){
     }
     return {key:k,name:(pr&&pr.seat)||SEAT[k]||k,availTxt,availCls,isAvail,priceHtml};
   });
+  const berthSpecs=[
+    ['yw','硬卧',['上铺','中铺','下铺']],
+    ['rw','软卧',['上铺','下铺']],
+  ];
+  for(const [base,label,berths] of berthSpecs){
+    if(!filteredKeys.some(k=>k===base||(PRICE_SEAT_ALIASES[base]||[]).includes(k)||(PRICE_SEAT_ALIASES[k]||[]).includes(base)))continue;
+    for(const berth of berths){
+      entries.push({key:`${base}_${berth}`,name:`${label}${berth}`,availTxt:'接口未提供',availCls:'none',isAvail:false,
+        priceHtml:'<span class="pd-price none">接口未提供</span>'});
+    }
+  }
+  return entries;
 }
 
 function priceDrawerHtml(l,opts={}){
@@ -1841,6 +1960,8 @@ document.querySelectorAll('input.station-ac').forEach(attachAC);
 const SEARCH_SIDE_IDS={
   from:{mode:'s-from-mode',main:'s-from',inputs:'s-from-inputs',strWrap:'s-f-str-wrap',str:'s-f-str',chipsBox:'s-from-chips-box',chips:'s-from-chips',mix:'s-from-mix',clr:'s-from-clr',preview:'s-from-preview'},
   to:{mode:'s-to-mode',main:'s-to',inputs:'s-to-inputs',strWrap:'s-t-str-wrap',str:'s-t-str',chipsBox:'s-to-chips-box',chips:'s-to-chips',mix:'s-to-mix',clr:'s-to-clr',preview:'s-to-preview'},
+  screen:{mode:'sc-mode',main:'sc-main',inputs:'sc-inputs',strWrap:'sc-str-wrap',str:'sc-str',chipsBox:'sc-chips-box',chips:'sc-chips',mix:'sc-mix',clr:'sc-clr',preview:'sc-preview'},
+  crawl:{mode:'cs-mode',main:'cs-main',inputs:'cs-inputs',strWrap:'cs-str-wrap',str:'cs-str',chipsBox:'cs-chips-box',chips:'cs-chips',mix:'cs-mix',clr:'cs-clr',preview:'cs-preview'},
 };
 const MODE_META={
   single:{ph:'站名或电报码，如：建阳',hint:'① 仅该站：严格按站名/电报码单站匹配，绝不换站或拆逗号'},
@@ -1850,8 +1971,10 @@ const MODE_META={
   all:{ph:'地级市或站名，如：泉州',hint:'⑤ 全市所有站：展开该市归属的全部车站（含下辖郊县站）'},
 };
 const odState={
-  from:{mode:'name',chips:[],expanded:false,pvSeq:0,pvTimer:null},
-  to:{mode:'name',chips:[],expanded:false,pvSeq:0,pvTimer:null},
+  from:{mode:'name',chips:[],expanded:false,pvSeq:0,pvTimer:null,pickSeq:0},
+  to:{mode:'name',chips:[],expanded:false,pvSeq:0,pvTimer:null,pickSeq:0},
+  screen:{mode:'name',chips:[],expanded:false,pvSeq:0,pvTimer:null,pickSeq:0},
+  crawl:{mode:'all',chips:[],expanded:false,pvSeq:0,pvTimer:null,pickSeq:0},
 };
 
 function getSideMode(side){return $(SEARCH_SIDE_IDS[side].mode).value;}
@@ -1878,7 +2001,7 @@ function renderMixedChips(side){
   const ids=SEARCH_SIDE_IDS[side],st=odState[side];
   $(ids.chips).innerHTML=st.chips.map((c,i)=>`<span class="od-chip" title="${esc(c.telecode||'')}${c.city?' · '+esc(c.city):''}">${esc(c.name)}<small style="opacity:.7">${c.telecode?' '+esc(c.telecode):''}</small><button type="button" data-idx="${i}" title="移除">×</button></span>`).join('');
   $(ids.chips).querySelectorAll('button[data-idx]').forEach(btn=>{
-    btn.onclick=e=>{e.stopPropagation();st.chips.splice(+btn.dataset.idx,1);renderMixedChips(side);schedulePreview(side,true);$(ids.mix).focus();};
+    btn.onclick=e=>{e.stopPropagation();st.pickSeq=(st.pickSeq||0)+1;st.chips.splice(+btn.dataset.idx,1);renderMixedChips(side);schedulePreview(side,true);$(ids.mix).focus();};
   });
   $(ids.clr).style.display=st.chips.length>=1?'':'none';
   $(ids.mix).placeholder=st.chips.length?'继续输入站名/城市添加…':MODE_META.mixed.ph;
@@ -2073,7 +2196,7 @@ function initSidePicker(side){
     const mySeq=++sSeq;
     try{
       const d=await api(`/api/stations/resolve?q=${encodeURIComponent(city)}&city_mode=all`);
-      if(mySeq!==sSeq||getSideMode(side)!=='string'||document.activeElement!==strInp)return;
+      if(mySeq!==sSeq||getSideMode(side)!=='string'||document.activeElement!==strInp||mainInp.value.trim()!==city)return;
       sCity=city;sAll=d.stations||[];
       renderStrBox();
     }catch(_e){}
@@ -2096,14 +2219,15 @@ function initSidePicker(side){
   const hideMix=()=>{mixBox.style.display='none';xSel=-1;};
   acHideHooks.push(hideMix);
   $(ids.chipsBox).addEventListener('click',()=>mixInp.focus());
-  $(ids.clr).onclick=e=>{e.stopPropagation();st.chips=[];mixInp.value='';renderMixedChips(side);schedulePreview(side,true);mixInp.focus();};
+  $(ids.clr).onclick=e=>{e.stopPropagation();st.pickSeq=(st.pickSeq||0)+1;st.chips=[];mixInp.value='';renderMixedChips(side);schedulePreview(side,true);mixInp.focus();};
   const pickMix=async(it)=>{
     hideMix();mixInp.value='';
+    const mySeq=++st.pickSeq;
     if(it.kind==='city_name'||it.kind==='city_all'){
       const cm=it.kind==='city_all'?'all':'name';
       try{
         const d=await api(`/api/stations/resolve?q=${encodeURIComponent(it.name)}&city_mode=${cm}`);
-        if(d.stations&&d.stations.length)addMixedStations(side,d.stations);
+        if(st.pickSeq===mySeq&&getSideMode(side)==='mixed'&&d.stations&&d.stations.length)addMixedStations(side,d.stations);
       }catch(_e){}
     }else{
       addMixedStations(side,[it]);
@@ -2161,6 +2285,8 @@ function initSidePicker(side){
 
   // 4) 切换该侧 5 档模式时自动同步可用状态（切入 mixed 自动解析展开为可编辑标签；切出不留死文本）
   modeSel.addEventListener('change',async()=>{
+    st.pickSeq=(st.pickSeq||0)+1;
+    const modeSeq=st.pickSeq;
     acHideHooks.forEach(fn=>fn());
     const oldMode=st.mode,newMode=modeSel.value;
     st.mode=newMode;st.expanded=false;
@@ -2170,9 +2296,10 @@ function initSidePicker(side){
       if(prevQ){
         try{
           const d=await api(`/api/stations/resolve?q=${encodeURIComponent(prevQ)}&city_mode=${encodeURIComponent(oldMode)}`);
+          if(st.pickSeq!==modeSeq||getSideMode(side)!=='mixed')return;
           if(d.ok&&d.stations.length)addMixedStations(side,d.stations);
           else mixInp.value=prevQ;
-        }catch(_e){mixInp.value=prevQ;}
+        }catch(_e){if(st.pickSeq===modeSeq&&getSideMode(side)==='mixed')mixInp.value=prevQ;}
       }
     }else if(oldMode==='mixed'&&newMode!=='mixed'){
       const names=st.chips.map(c=>c.name);
@@ -2193,6 +2320,7 @@ function initSidePicker(side){
         if(curQ){
           try{
             const d=await api(`/api/stations/resolve?q=${encodeURIComponent(curQ)}&city_mode=string`);
+            if(st.pickSeq!==modeSeq||getSideMode(side)!==newMode)return;
             if(d.ok&&d.stations.length===1)mainInp.value=d.stations[0].name;
           }catch(_e){}
         }
@@ -2217,6 +2345,8 @@ function initSidePicker(side){
 
 initSidePicker('from');
 initSidePicker('to');
+initSidePicker('screen');
+initSidePicker('crawl');
 
 $('s-swap').addEventListener('click',()=>{
   acHideHooks.forEach(fn=>fn());
@@ -2690,7 +2820,7 @@ const PROVINCE_REGIONS=[
 ];
 const ALL_PROVINCES=PROVINCE_REGIONS.flatMap(r=>r[1]);
 const SEARCH_DEFAULTS={
-  sort:'duration',schemeType:'',maxLegs:2,treePruneMode:'off',treeViewMode:'by_province',pageSize:50,minWait:30,maxWait:360,
+  sort:'duration',schemeType:'',maxLegs:2,treePruneMode:'off',treeViewMode:'by_province',pageSize:50,minWait:5,maxWait:600,
   transferScope:'all',radiusKm:20,crossTimeMode:'smart',fixedExtra:60,
   transitDiscountOn:true,transitDiscountMin:15,transitProximityM:1500,
   fallbackUngeocoded:false,pruneLevel:'balanced',fk:8,maxh:48,detour:0,dom:false,
@@ -2752,7 +2882,14 @@ function loadAndMigrateSearchPrefs(){
   if(rawV2){
     try{
       const p=JSON.parse(rawV2);
-      if(p&&typeof p==='object'){searchPrefs={...SEARCH_DEFAULTS,...p};return;}
+      if(p&&typeof p==='object'){
+        if(p.waitDefaultsRev!==2){
+          if(p.minWait===30&&p.maxWait===360){p.minWait=5;p.maxWait=600;}
+          p.waitDefaultsRev=2;
+          try{localStorage.setItem(SEARCH_PREFS_KEY,JSON.stringify(p));}catch(_e){}
+        }
+        searchPrefs={...SEARCH_DEFAULTS,...p};return;
+      }
     }catch(_e){}
   }
   const legacyKeys=['rail12306_search_v1','transferSearch:v1','search_prefs'];
@@ -2801,8 +2938,8 @@ function applyPrefsToDOM(){
   if($('s-tree-mode'))$('s-tree-mode').value=['off','step','live'].includes(searchPrefs.treePruneMode)?searchPrefs.treePruneMode:'off';
   treeViewMode=searchPrefs.treeViewMode==='by_city'?'by_city':'by_province';
   if($('s-size'))$('s-size').value=String(searchPrefs.pageSize||50);
-  if($('s-min'))$('s-min').value=String(searchPrefs.minWait??30);
-  if($('s-max'))$('s-max').value=String(searchPrefs.maxWait??360);
+  if($('s-min'))$('s-min').value=String(searchPrefs.minWait??5);
+  if($('s-max'))$('s-max').value=String(searchPrefs.maxWait??600);
   transferScope=['all','only_same','only_cross'].includes(searchPrefs.transferScope)?searchPrefs.transferScope:'all';
   if($('s-radius'))$('s-radius').value=String(searchPrefs.radiusKm??20);
   if($('s-cross-mode'))$('s-cross-mode').value=searchPrefs.crossTimeMode==='fixed'?'fixed':'smart';
@@ -2831,7 +2968,7 @@ function saveSearchPrefs(){
     ...searchPrefs,
     version:2,
     sort:raw.sort,schemeType:raw.schemeType,maxLegs:raw.maxLegs,treePruneMode:raw.treePruneMode,treeViewMode:treeViewMode,pageSize:raw.pageSize,
-    minWait:raw.minWaitRaw??30,maxWait:raw.maxWaitRaw??360,
+    minWait:raw.minWaitRaw??5,maxWait:raw.maxWaitRaw??600,
     transferScope:raw.transferScope,
     radiusKm:raw.radiusRaw??20,
     crossTimeMode:raw.crossTimeMode,
@@ -3243,8 +3380,8 @@ function removeParamChip(key){
   const localKeys=new Set(['filter','seat','dep','arr','hideFallback','hideSuspect']);
   const beforeCount=R?filterPlans([...R.direct,...R.transfers]).length:0;
   let label=key;
-  if(key==='minWait'){$('s-min').value='30';label='最短等';}
-  else if(key==='maxWait'){$('s-max').value='360';label='最长等';}
+  if(key==='minWait'){$('s-min').value='5';label='最短等';}
+  else if(key==='maxWait'){$('s-max').value='600';label='最长等';}
   else if(key==='radius'){$('s-radius').value='20';label='物理半径';}
   else if(key==='fixedExtra'){$('s-cross').value='60';label='固定加时';}
   else if(key==='transitOff'){$('s-transit-on').checked=true;label='已关城轨减时';}
@@ -3662,6 +3799,7 @@ function estSeatsList(l){
 function priceKey(p){
   let sum=0,est=false,miss=false,waitlist=false,allSoldOut=false;
   for(const l of p.legs){
+    if(l.service_check==='not_running'){miss=true;continue;}
     const info=legPriceInfo(l);
     if(info){
       sum+=info.minPrice;
@@ -3678,6 +3816,7 @@ function priceKey(p){
 function totalPrice(p){
   let min=0,max=0,est=false,miss=false,has=false,waitlist=false;
   for(const l of p.legs){
+    if(l.service_check==='not_running'){miss=true;continue;}
     const info=legPriceInfo(l);
     if(info){
       min+=info.minPrice;max+=info.minPrice;has=true;
@@ -3698,9 +3837,10 @@ function totalPrice(p){
 }
 function sortPlans(list){
   const mode=$('s-sort').value,a=[...list];
-  if(mode==='depart')a.sort((x,y)=>x.legs[0].depart.localeCompare(y.legs[0].depart)||x.total_min-y.total_min);
-  else if(mode==='price')a.sort((x,y)=>{const u=priceKey(x),v=priceKey(y);return u[0]-v[0]||u[1]-v[1]||u[2]-v[2]||u[3]-v[3]||u[4]-v[4]||x.total_min-y.total_min;});
-  else a.sort((x,y)=>x.total_min-y.total_min);
+  const nr=p=>p.legs.some(l=>l.service_check==='not_running')?1:0;
+  if(mode==='depart')a.sort((x,y)=>nr(x)-nr(y)||x.legs[0].depart.localeCompare(y.legs[0].depart)||x.total_min-y.total_min);
+  else if(mode==='price')a.sort((x,y)=>{const u=priceKey(x),v=priceKey(y);return nr(x)-nr(y)||u[0]-v[0]||u[1]-v[1]||u[2]-v[2]||u[3]-v[3]||u[4]-v[4]||x.total_min-y.total_min;});
+  else a.sort((x,y)=>nr(x)-nr(y)||x.total_min-y.total_min);
   return a;
 }
 function matchTrainToken(train,tok,obj){
@@ -3896,6 +4036,7 @@ function railTableHeadHtml(effCols){
 }
 
 function legMinPriceBadge(l){
+  if(l.service_check==='not_running')return '<div class="m-minp est">当日不开行</div>';
   const info=legPriceInfo(l);
   if(info){
     return `<div class="m-minp">¥${yuan(info.minPrice)}<span style="font-size:11px;font-weight:400">起</span></div>${info.cheapestWaitlist?'<div style="font-size:11px;color:#d97706">可候补</div>':''}`;
@@ -3917,6 +4058,7 @@ function renderMobileLegHtml(l,p,i,effCols,gone){
   const arrTag=arrTagInfo(l);
   const depHM=l.depart.slice(11,16),arrHM=l.arrive.slice(11,16);
   const ddShort=dayDiffBadgeShort(l.depart,l.arrive);
+  const notRunning=l.service_check==='not_running';
 
   // 按生效列顺序筛选本车有数据的席位，对齐网页端合并/折叠规则
   const seatItems=[];
@@ -3939,7 +4081,9 @@ function renderMobileLegHtml(l,p,i,effCols,gone){
   }
 
   let seatArea='';
-  if(isPriceOpen){
+  if(notRunning){
+    seatArea=`<div class="m-strip"><span class="toolbar-warn">该车当日不开行</span><span style="color:var(--muted)">不查询余票和价格</span></div>`;
+  }else if(isPriceOpen){
     seatArea=`<div class="m-slist">${seatDetailEntries(l).map(e=>`<div class="m-srow">
       <b>${esc(e.name)}</b>
       <span>${e.priceHtml}</span>
@@ -3970,7 +4114,7 @@ function renderMobileLegHtml(l,p,i,effCols,gone){
 
   const dispCode=displayTrainCode(l.train,l);
   const aliasNote=legAliasNote(l.train,l,dispCode);
-  const stTag=l.can_web_buy==='N'?'<span style="color:#dc2626">不可网购</span>':(l.ticket_error?`<span style="color:#dc2626">${esc(l.ticket_error)}</span>`:(l.ticket_updated?`更新 ${esc(l.ticket_updated.slice(5))}`:''));
+  const stTag=notRunning?'<span style="color:#dc2626">该车当日不开行 · 已跳过余票/价格查询</span>':(l.can_web_buy==='N'?'<span style="color:#dc2626">不可网购</span>':(l.ticket_error?`<span style="color:#dc2626">${esc(l.ticket_error)}</span>`:(l.ticket_updated?`更新 ${esc(l.ticket_updated.slice(5))}`:'')));
   return `<div class="m-leg-card" data-rowkey="${esc(rowKey)}">
     <div class="m-top">
       <div class="m-end">
@@ -3978,7 +4122,7 @@ function renderMobileLegHtml(l,p,i,effCols,gone){
         <div class="m-stn"><span class="st-tag ${isOri?'ori':'pass'}">${isOri?'始':'过'}</span><span>${esc(l.from)}</span></div>
       </div>
       <div class="m-mid" onclick="toggleTT(${escJsArg(p._k)},${i})" title="点击展开/收起经停时刻表">
-        <div class="m-code">${trainBadge(l.train,l)}${styleBadges(l)}${lineBadge(l)}</div>
+        <div class="m-code">${trainBadge(l.train,l)}${styleBadges(l)}${lineBadge(l)}${notRunning?' <span class="kflag est">当日不开行</span>':''}</div>
         <div class="m-arrow"><span class="m-arrow-line"></span><span>${fmtMin(l.duration_min)} ${isTTOpen?'▴':'▾'}</span><span class="m-arrow-line"></span></div>
       </div>
       <div class="m-end right">
@@ -3993,7 +4137,7 @@ function renderMobileLegHtml(l,p,i,effCols,gone){
       <span class="mono">${aliasNote?esc(aliasNote)+' ':''}${esc(l.train_no||'')}${l.from_station_no&&l.to_station_no?' #'+esc(l.from_station_no)+'→'+esc(l.to_station_no):''} ${stTag}</span>
       <span style="display:inline-flex;gap:6px">
         <button type="button" class="mini${isTTOpen?' active':''}" onclick="toggleTT(${escJsArg(p._k)},${i})">${isTTOpen?'收起时刻 ▴':'时刻表 ▾'}</button>
-        <button type="button" class="mini${isPriceOpen?' active':''}" onclick="togglePriceRow(${escJsArg(rowKey)})">${isPriceOpen?'收起票价 ▴':'票价详情 ▾'}</button>
+        ${notRunning?'<button type="button" class="mini" disabled>当日不开行</button>':`<button type="button" class="mini${isPriceOpen?' active':''}" onclick="togglePriceRow(${escJsArg(rowKey)})">${isPriceOpen?'收起票价 ▴':'票价详情 ▾'}</button>`}
       </span>
     </div>
   </div>`;
@@ -4001,14 +4145,28 @@ function renderMobileLegHtml(l,p,i,effCols,gone){
 
 const RULE_LABEL_MAP={radius:'半径建边',group:'换乘组',override:'站对覆盖',fallback:'低置信回退'};
 const ACCESS_MODE_LABEL={walk:'重轨步行≤800m',short_bus:'重轨短驳≤1.5km',long_bus_or_taxi:'重轨远驳/打车',none:'无重轨数据'};
+const EXTREME_TRANSFER_MIN=20;
 function transferLedgerHtml(tr,nextLeg){
   const fromLabel=fmtStation(tr.station,tr.telecode);
   const waitVal=tr.wait_min||0;
+  const extreme=waitVal<EXTREME_TRANSFER_MIN;
+  const facilityStatus=tr.transfer_facility_status||'unknown';
+  const facilitySource=tr.transfer_facility_source||'';
+  const facilityBadge=!tr.same?'':(facilityStatus==='listed'
+    ?' <span class="kflag real" title="12306 官方小程序设施清单标注“中转换乘”；不代表通道实时可用">官方标注中转换乘</span>'
+    :facilityStatus==='not_listed'
+      ?' <span class="kflag est" title="官方设施清单未列出；不代表物理上一定不可换乘">官方未标注中转换乘</span>'
+      :' <span class="kflag" title="尚未同步或人工设为未知">设施状态未知</span>')
+    +(facilitySource==='manual'?'<small style="color:var(--muted)">（人工）</small>':'');
+  const caution=tr.transfer_recommendation==='caution'||(extreme&&facilityStatus==='listed');
+  const extremeBadge=extreme?` <span class="kflag est">${caution?'极短换乘':'极限换乘'}</span>`:'';
+  const extremeWarn=extreme?` <span class="toolbar-warn">${caution?'谨慎选择':'不推荐'}</span>`:'';
+  const extremeTitle=extreme?(tr.transfer_recommendation_text||'换乘等待少于 20 分钟，请谨慎选择。'):'';
   if(tr.same){
     return {
-      main:`⏱ 同站换乘 · ${esc(fromLabel)}`,
-      right:`实际停 <b>${fmtMin(waitVal)}</b>`,
-      title:''
+      main:`⏱ 同站换乘 · ${esc(fromLabel)}${facilityBadge}${extremeBadge}`,
+      right:`实际停 <b>${fmtMin(waitVal)}</b>${extremeWarn}`,
+      title:[tr.transfer_facility_note,extremeTitle].filter(Boolean).join(' ')
     };
   }
   const toLabel=fmtStation(tr.to_station||(nextLeg&&nextLeg.from)||'',tr.to_telecode||(nextLeg&&nextLeg.from_telecode)||'');
@@ -4029,9 +4187,9 @@ function transferLedgerHtml(tr,nextLeg){
   const suspectBadge=tr.is_suspect?' <span class="kflag gone">含可疑坐标</span>':'';
   const reasonTip=tr.transit_reason||'';
   return {
-    main:`⏱ <span class="kflag ${ruleCls}">${esc(ruleText)}</span>${suspectBadge} ${esc(fromLabel)} → ${esc(toLabel)} <span class="num" style="color:var(--muted)">(${esc(distTxt)}${accTxt?' · '+esc(accTxt):''})</span> · <span class="mono">${esc(formula)}</span>`,
-    right:`实际停 <b>${fmtMin(waitVal)}</b> · 净候车 <b class="num">${bufVal}m</b>`,
-    title:reasonTip
+    main:`⏱ <span class="kflag ${ruleCls}">${esc(ruleText)}</span>${suspectBadge}${extremeBadge} ${esc(fromLabel)} → ${esc(toLabel)} <span class="num" style="color:var(--muted)">(${esc(distTxt)}${accTxt?' · '+esc(accTxt):''})</span> · <span class="mono">${esc(formula)}</span>`,
+    right:`实际停 <b>${fmtMin(waitVal)}</b> · 净候车 <b class="num">${bufVal}m</b>${extremeWarn}`,
+    title:[reasonTip,extremeTitle].filter(Boolean).join(' ')
   };
 }
 
@@ -4120,6 +4278,9 @@ function planHtml(p,effCols,viewMode){
   const tagTransfer=trs.length?(trs.every(t=>t.same)?'全程同站换乘':(trs.every(t=>!t.same)?'全程异站换乘':'含异站换乘')):'';
   const hasFb=trs.some(t=>t.is_fallback||t.source_rule==='fallback');
   const hasSusp=trs.some(t=>t.is_suspect);
+  const extremeTrs=trs.filter(t=>(t.wait_min||0)<EXTREME_TRANSFER_MIN);
+  const hasExtreme=extremeTrs.length>0;
+  const extremeCaution=extremeTrs.some(t=>t.transfer_recommendation==='caution'||(t.same&&t.transfer_facility_status==='listed'));
   const metaBits=[
     p._type==='direct'?'直达':`换乘${trs.length}次`,
     tagTransfer,
@@ -4129,6 +4290,7 @@ function planHtml(p,effCols,viewMode){
   const warnFlags=[
     hasFb?`<span class="kflag rule-fallback">含低置信回退</span>`:'',
     hasSusp?`<span class="kflag gone">含可疑坐标</span>`:'',
+    hasExtreme?`<span class="kflag est" title="${extremeCaution?'官方标注中转换乘，但等待极短，仍请谨慎':'换乘等待少于 20 分钟，且官方未标注或状态未知，不推荐'}">含${extremeCaution?'极短换乘(谨慎)':'极限换乘(不推荐)'}</span>`:'',
     gone?`<span class="kflag gone">已发车</span>`:''
   ].filter(Boolean).join('');
 
@@ -4159,6 +4321,7 @@ function planHtml(p,effCols,viewMode){
       const rowKey=`${p._k}-${i}`;
       const isTTOpen=openTT.has(rowKey);
       const isPriceOpen=openPrice.has(rowKey);
+      const notRunning=l.service_check==='not_running';
       const fno=String(l.from_station_no||'').replace(/^0+/,'');
       const isOri=(fno==='1');
       const arrTag=arrTagInfo(l);
@@ -4166,10 +4329,11 @@ function planHtml(p,effCols,viewMode){
       const aliasNote=legAliasNote(l.train,l,dispCode);
       const meta=`${esc(l.train_no||'')}${l.from_station_no&&l.to_station_no?' #'+esc(l.from_station_no)+'→'+esc(l.to_station_no):''}${aliasNote?' '+esc(aliasNote):''}`;
       let statusLine=l.ticket_updated?'<div class="rail-dur-sub">实时余票</div>':(l.prices&&l.prices.length?'<div class="rail-dur-sub">含实价</div>':'<div class="rail-dur-sub">估价/待查</div>');
-      if(l.can_web_buy==='N')statusLine='<div class="rail-dur-sub err">不可网上购</div>';
+      if(notRunning)statusLine='<div class="rail-dur-sub err">该车当日不开行 · 不查余票/价格</div>';
+      else if(l.can_web_buy==='N')statusLine='<div class="rail-dur-sub err">不可网上购</div>';
       if(l.ticket_error)statusLine=`<div class="rail-dur-sub err" title="${esc(l.ticket_error)}">${esc(l.ticket_error)}</div>`;
 
-      const badgesHtml=styleBadges(l)+lineBadge(l);
+      const badgesHtml=styleBadges(l)+lineBadge(l)+(notRunning?' <span class="kflag est">当日不开行</span>':'');
       rowsHtml+=`<tr class="rail-row${i%2?' row-alt':''}">
         <td class="rail-train-cell">
           <button type="button" class="tcode-btn ${isBlueCode(dispCode)?'blue':'green'}" onclick="toggleTT(${escJsArg(p._k)},${i})" title="点击展开经停时刻表">${esc(dispCode)} ▾</button>
@@ -4188,11 +4352,11 @@ function planHtml(p,effCols,viewMode){
           <div class="rail-dur-val">${fmtMin(l.duration_min)}</div>
           ${statusLine}
         </td>
-        ${effCols.map(col=>seatGridCellHtml(l,col,rowKey,displayCfg.showGridPrices)).join('')}
+        ${notRunning?`<td colspan="${effCols.length}" class="rail-dur-sub err">该车当日不开行，不查询余票和价格</td>`:effCols.map(col=>seatGridCellHtml(l,col,rowKey,displayCfg.showGridPrices)).join('')}
         <td class="rail-ops-cell">
           <div class="rail-ops-stack">
             <button type="button" class="mini${isTTOpen?' active':''}" onclick="toggleTT(${escJsArg(p._k)},${i})">${isTTOpen?'收起时刻 ▴':'时刻表 ▾'}</button>
-            <button type="button" class="mini${isPriceOpen?' active':''}" onclick="togglePriceRow(${escJsArg(rowKey)})">${isPriceOpen?'收起票价 ▴':'票价详情 ▾'}</button>
+            ${notRunning?'<button type="button" class="mini" disabled>当日不开行</button>':`<button type="button" class="mini${isPriceOpen?' active':''}" onclick="togglePriceRow(${escJsArg(rowKey)})">${isPriceOpen?'收起票价 ▴':'票价详情 ▾'}</button>`}
           </div>
         </td>
       </tr>`;
@@ -4275,15 +4439,19 @@ function togglePlanPrices(k){
 function findPlan(k){return (k[0]==='d'?R.direct:R.transfers)[+k.slice(1)];}
 function planLegs(p){return p.legs.map(l=>({train_no:l.train_no,train:l.train,date:l.depart.slice(0,10),
   from_telecode:l.from_telecode,to_telecode:l.to_telecode,from_name:l.from,to_name:l.to,
-  depart:l.depart,arrive:l.arrive,from_station_no:l.from_station_no,to_station_no:l.to_station_no}));}
+  depart:l.depart,arrive:l.arrive,from_station_no:l.from_station_no,to_station_no:l.to_station_no,
+  service_check:l.service_check||''}));}
 async function queryPlan(k){
   const p=findPlan(k);
   if(departed(p)){msg('s-msg','该方案已有车次发车，不再提供实时查询',false);return;}
-  await submitPlanLegs(planLegs(p),`方案 ${p.legs.map(l=>fmtTrain(l.train,l.train_no)).join(' + ')}`);
+  const legs=planLegs(p).filter(l=>l.service_check!=='not_running');
+  if(!legs.length){msg('s-msg','该方案含当日不开行车次，不查询余票和价格',false);return;}
+  await submitPlanLegs(legs,`方案 ${p.legs.map(l=>fmtTrain(l.train,l.train_no)).join(' + ')}`);
 }
 async function queryLeg(k,i){
   const p=findPlan(k);if(!p||!p.legs[i])return;
   const l=p.legs[i];
+  if(l.service_check==='not_running'){msg('s-msg','该车当日不开行，不查询余票和价格',false);return;}
   if(l.depart<=cnNowStr()){msg('s-msg','该程车次已发车，不再提供实时查询',false);return;}
   await submitPlanLegs([planLegs(p)[i]],fmtTrain(l.train,l.train_no));
 }
@@ -4309,7 +4477,7 @@ async function autoQuery(){
   const list=sortPlans(filterPlans([...R.direct,...R.transfers]));
   const size=+$('s-size').value||50;
   const pagePlans=list.slice((page-1)*size,page*size).filter(p=>!departed(p));
-  const legs=pagePlans.flatMap(planLegs);
+  const legs=pagePlans.flatMap(planLegs).filter(l=>l.service_check!=='not_running');
   if(!legs.length)return;
   const myGen=++planGen;
   await cancelActivePlanJob(true);
@@ -4576,6 +4744,85 @@ $('w-go').onclick=async()=>{
   catch(e){msg('w-msg',e.message,false);}
   btn.disabled=false;
 };
+let crawlScopePoll=null,activeCrawlScopeJob=null,crawlScopeMetaLoaded=false,crawlScopeMetaSeq=0,crawlScopePreviewSeq=0;
+function crawlScopeBody(){
+  const scope=$('cs-scope').value,province=$('cs-province').value,city=$('cs-city').value;
+  return {
+    scope,province:(scope==='province'||scope==='city')?province:'',city:(scope==='city'||(scope==='province'&&province))?city:'',
+    station_mode:getSideMode('crawl'),query:getSideQuery('crawl'),date:$('cs-date').value,
+    phase:$('cs-phase').value,force:$('cs-force').checked,retry_errors:$('cs-retry').checked,
+    skip_db_screens:$('cs-skip-db').checked,refresh_stations:$('cs-refresh-stations').checked,
+  };
+}
+function updateCrawlScopeUI(){
+  const scope=$('cs-scope').value;
+  $('cs-province').disabled=!(scope==='province'||scope==='city');
+  $('cs-city').disabled=!(scope==='city'||(scope==='province'&&$('cs-province').value));
+}
+async function loadCrawlScopeMeta(province=''){
+  const mySeq=++crawlScopeMetaSeq;
+  try{
+    const d=await api('/api/crawl/scope/meta?province='+encodeURIComponent(province));
+    if(mySeq!==crawlScopeMetaSeq)return;
+    const psel=$('cs-province'),csel=$('cs-city');
+    const pkeep=psel.value||province;
+    psel.innerHTML='<option value="">全部/不限</option>'+d.provinces.map(p=>`<option value="${esc(p.name)}">${esc(p.name)}（${p.station_count}站）</option>`).join('');
+    psel.value=pkeep;
+    const ckeep=csel.value;
+    csel.innerHTML='<option value="">全部/不限</option>'+d.cities.map(c=>`<option value="${esc(c.name)}">${esc(c.name)}（${c.station_count}站）</option>`).join('');
+    csel.value=ckeep;
+    crawlScopeMetaLoaded=true;updateCrawlScopeUI();
+  }catch(e){msg('cs-msg',e.message,false);}
+}
+async function previewCrawlScope(){
+  const mySeq=++crawlScopePreviewSeq;
+  try{
+    const body=crawlScopeBody();
+    const d=await post('/api/crawl/scope/preview',body);
+    if(mySeq!==crawlScopePreviewSeq)return;
+    $('cs-summary').textContent=`范围指纹 ${d.scope_key} · ${d.stations_total} 站 · 预计大屏请求 ${d.estimated_screen_requests} · 预计时刻表请求 ${d.estimated_timetable_requests} · 合计约 ${d.estimated_requests} 次`;
+    msg('cs-msg',`【范围预览】匹配 ${d.stations_total} 站`);
+  }catch(e){msg('cs-msg',e.message,false);}
+}
+async function startCrawlScope(){
+  const btn=$('cs-start');btn.disabled=true;
+  try{
+    const body=crawlScopeBody();
+    if(!body.date)throw new Error('请选择乘车日期');
+    const r=await post('/api/crawl/scope/start',body);
+    const jobId=r.job_id;activeCrawlScopeJob=jobId;
+    setCancelBtn('cs-cancel',jobId,async()=>{try{await post('/api/jobs/'+jobId+'/cancel',{});}catch(_e){}});
+    msg('cs-msg',`【省市爬取】任务已启动：${r.stations} 站`);
+    if(crawlScopePoll)clearTimeout(crawlScopePoll);
+    const poll=async()=>{
+      if(activeCrawlScopeJob!==jobId)return;
+      try{
+        const j=await api('/api/jobs/'+jobId);
+        if(activeCrawlScopeJob!==jobId)return;
+        setProg('cs-prog',j.done,j.total);
+        $('cs-log').textContent=[j.current||'',...(j.errors||[])].filter(Boolean).join('\n');
+        if(j.status==='running'){
+          const pct=j.total?` (${Math.round(j.done*100/j.total)}%)`:'';
+          msg('cs-msg',`【省市爬取】${j.phase||'运行中'} ${j.done}/${j.total}${pct}${etaTxt(j)}${j.current?` — ${j.current}`:''}`);
+          crawlScopePoll=setTimeout(poll,1000);return;
+        }
+        crawlScopePoll=null;activeCrawlScopeJob=null;setCancelBtn('cs-cancel',null);setProg('cs-prog',null);btn.disabled=false;
+        const s=j.result||{};
+        $('cs-summary').textContent=`范围指纹 ${s.scope_key||''} · 车站 ${s.stations_total||0} · 大屏成功 ${s.screens_crawled||0} 失败 ${s.screens_failed||0} · 时刻表成功 ${s.timetables_crawled||0} 失败 ${s.timetables_failed||0}`;
+        msg('cs-msg',`【省市爬取】${j.status==='cancelled'?'已停止':j.status==='error'?'失败':'完成'}${actualDurTxt(j.elapsed_sec)}`+(j.errors.length?`，错误 ${j.errors.length} 项：\n${j.errors.join('\n')}`:''),j.status==='done');
+      }catch(e){
+        if(activeCrawlScopeJob!==jobId)return;
+        crawlScopePoll=null;activeCrawlScopeJob=null;setCancelBtn('cs-cancel',null);setProg('cs-prog',null);btn.disabled=false;msg('cs-msg',e.message,false);
+      }
+    };
+    crawlScopePoll=setTimeout(poll,1000);
+  }catch(e){btn.disabled=false;msg('cs-msg',e.message,false);}
+}
+$('cs-scope').onchange=()=>{updateCrawlScopeUI();if($('cs-scope').value==='province'||$('cs-scope').value==='city')loadCrawlScopeMeta($('cs-province').value);};
+$('cs-province').onchange=()=>{loadCrawlScopeMeta($('cs-province').value);updateCrawlScopeUI();};
+$('cs-preview-btn').onclick=previewCrawlScope;
+$('cs-start').onclick=startCrawlScope;
+
 async function loadRate(){
   try{
     const r=await api('/api/rate');
@@ -4620,6 +4867,89 @@ function renderStationTrainsTable(){
       <td class="num">${esc(t.arrive_time)}</td><td class="num">${esc(t.start_time)}</td><td class="num">${t.start_day_diff??0}</td>
       <td><button type="button" class="mini" onclick="crawlTT(${escJsArg(t.train_no)},${escJsArg(t.station_train_code)})">抓时刻表</button></td></tr>`).join('')+'</table>';
 }
+
+let lastStationScreenView=null,screenPoll=null,activeScreenJob=null;
+function runningFigLabel(fig){
+  if(!fig)return '<span class="muted">未知</span>';
+  const m=String(fig).match(/^(\d{8})#(\d+)#(\d+)#(\d{8})$/);
+  if(!m)return `<span class="mono" title="无法解析的运行图">${esc(fig)}</span>`;
+  const mask=+m[2],step=+m[3];
+  const kind=(mask===1&&step===1)?'每日':`${step}天周期·掩码${mask}`;
+  return `<span class="mono" title="${esc(fig)}">${esc(kind)}</span>`;
+}
+function renderStationScreenTable(){
+  const data=lastStationScreenView;
+  if(!data)return;
+  const total=data.stations.reduce((n,s)=>n+s.rows.length,0);
+  const empty=data.stations.filter(s=>!s.rows.length).map(s=>s.name).join('、');
+  $('sc-summary').textContent=`${data.date} · ${data.stations.length} 站 · ${total} 条大屏记录${empty?` · 空站：${empty}`:''}`;
+  $('sc-table').innerHTML=data.stations.map(st=>{
+    const rows=st.rows.length?st.rows.map(t=>`<tr>
+      <td>${trainBadge(t.station_train_code,t)} <span class="mono" style="color:var(--muted)">${esc(t.train_no||'--')}</span><br>${styleBadges(t)}</td>
+      <td>${esc(fmtStation(t.start_station_name,t.start_station_telecode))} → ${esc(fmtStation(t.end_station_name,t.end_station_telecode))}</td>
+      <td class="num">${esc(t.arrive_time||'--')}</td><td class="num">${esc(t.start_time||'--')}</td>
+      <td class="num">${t.station_no??'--'}</td><td>${runningFigLabel(t.running_fig)}</td>
+      <td class="mono">${esc(t.fetched_at||'--')}</td>
+      <td><button type="button" class="mini" onclick="crawlTT(${escJsArg(t.train_no)},${escJsArg(t.station_train_code)})">时刻表</button></td>
+    </tr>`).join(''):'<tr><td colspan="8" class="muted" style="text-align:center;padding:18px">该站该日无大屏记录</td></tr>';
+    return `<div class="card" style="margin:10px 0;padding:12px"><h3 style="margin:0 0 8px">${esc(st.name)} <span class="mono muted">${esc(st.telecode)}</span> · ${st.rows.length} 趟</h3><div class="scroll"><table class="std-tbl"><tr><th>车次 / 代号</th><th>始发→终到</th><th>到达</th><th>出发</th><th>站序</th><th>运行图</th><th>采集时间</th><th>操作</th></tr>${rows}</table></div></div>`;
+  }).join('');
+}
+async function resolveScreenSelection(){
+  const q=getSideQuery('screen'),mode=getSideMode('screen');
+  if(!q)throw new Error('请先选择车站或城市范围');
+  const d=await api(`/api/stations/resolve?q=${encodeURIComponent(q)}&city_mode=${encodeURIComponent(mode)}`);
+  if(!d.ok||!d.stations||!d.stations.length)throw new Error(d.error||'未匹配到车站');
+  const codes=[...new Set(d.stations.map(s=>s.telecode).filter(Boolean))];
+  if(!codes.length)throw new Error('所选范围没有可用电报码');
+  if(codes.length>50)throw new Error(`当前范围 ${codes.length} 站，超过单批 50 站上限，请缩小范围`);
+  return {codes,date:$('sc-date').value,stations:d.stations};
+}
+async function loadStationScreen(selection,quiet=false){
+  const sel=selection||await resolveScreenSelection();
+  if(!sel.date)throw new Error('请选择乘车日期');
+  const data=await api(`/api/station_trains/batch?telecodes=${encodeURIComponent(sel.codes.join(','))}&date=${encodeURIComponent(sel.date)}`);
+  lastStationScreenView=data;renderStationScreenTable();
+  if(!quiet)msg('sc-msg',`【车站大屏】已从本地读取 ${data.stations.length} 站`);
+  return data;
+}
+async function refreshStationScreen(){
+  const btn=$('sc-refresh');btn.disabled=true;
+  try{
+    const sel=await resolveScreenSelection();
+    const r=await post('/api/crawl/station_trains/batch',{telecodes:sel.codes,date:sel.date});
+    const jobId=r.job_id;
+    activeScreenJob=jobId;
+    setCancelBtn('sc-cancel',jobId,async()=>{try{await post('/api/jobs/'+jobId+'/cancel',{});}catch(_e){}});
+    msg('sc-msg',`【车站大屏】开始刷新 ${sel.codes.length} 站（${sel.date}）`);
+    if(screenPoll)clearTimeout(screenPoll);
+    const poll=async()=>{
+      if(activeScreenJob!==jobId)return;
+      try{
+        const j=await api('/api/jobs/'+jobId);
+        if(activeScreenJob!==jobId)return;
+        setProg('sc-prog',j.done,j.total);
+        $('sc-log').textContent=[j.current||'',...(j.errors||[])].filter(Boolean).join('\n');
+        if(j.status==='running'){
+          const pct=j.total?` (${Math.round(j.done*100/j.total)}%)`:'';
+          msg('sc-msg',`【车站大屏】${j.done}/${j.total}${pct}${etaTxt(j)}${j.current?` — ${j.current}`:''}`);
+          screenPoll=setTimeout(poll,1000);
+          return;
+        }
+        setCancelBtn('sc-cancel',null);setProg('sc-prog',null);
+        await loadStationScreen(sel,true);
+        screenPoll=null;activeScreenJob=null;$('sc-refresh').disabled=false;
+        msg('sc-msg',`【车站大屏】${j.status==='cancelled'?'已停止':'刷新完成'} ${j.done}/${j.total}${actualDurTxt(j.elapsed_sec)}`+(j.errors.length?`，失败 ${j.errors.length} 站：\n${j.errors.join('\n')}`:''),j.status!=='cancelled'&&!j.errors.length);
+      }catch(e){
+        if(activeScreenJob!==jobId)return;
+        screenPoll=null;activeScreenJob=null;setCancelBtn('sc-cancel',null);setProg('sc-prog',null);$('sc-refresh').disabled=false;msg('sc-msg',e.message,false);
+      }
+    };
+    screenPoll=setTimeout(poll,1000);
+  }catch(e){$('sc-refresh').disabled=false;msg('sc-msg',e.message,false);}
+}
+$('sc-load').onclick=async()=>{try{await loadStationScreen();}catch(e){msg('sc-msg',e.message,false);}};
+$('sc-refresh').onclick=refreshStationScreen;
 $('c-st-go').onclick=async()=>{
   const btn=$('c-st-go');btn.disabled=true;
   const ctrl=new AbortController(),t0=performance.now();
@@ -4792,6 +5122,7 @@ function applyDisplayAndRedraw(){
   render();
   drawTicketsTable();
   renderStationTrainsTable();
+  renderStationScreenTable();
   renderBrowseTrainsTable();
 }
 function renderDisplaySettings(){
@@ -4968,14 +5299,14 @@ $('b-go').onclick=async()=>{
 };
 
 // ---------- 方案 C v2：地理坐标、重轨邻近、换乘组、站对覆盖与重轨城市 ----------
-let geoPoll=null,activeGeoJob=null;
+let geoPoll=null,activeGeoJob=null,facilityPoll=null,activeFacilityJob=null;
 async function loadGeoAll(){
   await Promise.all([loadGeoStatus(),loadGeoStations(),loadTransferGroups(),loadTransferPairs(),loadTransitCities()]);
 }
 async function loadGeoStatus(){
   try{
     const s=await api('/api/geo/status');
-    const cp=s.checkpoint||{};
+    const cp=s.checkpoint||{},fac=s.transfer_facilities||{};
     $('g-stats').innerHTML=[
       ['有效坐标',`${s.ok_coords||0} / ${s.total||0} (${s.pct||0}%)`],
       ['人工锁定',s.verified_coords||0],
@@ -4983,6 +5314,7 @@ async function loadGeoStatus(){
       ['缺失坐标',s.missing||0],
       ['重轨站点',s.rail_stops_count||0],
       ['接驳已测算',s.rail_proximity_ready||0],
+      ['换乘设施',`${fac.listed||0} 标注 / ${fac.not_listed||0} 未标注 / ${fac.unknown||0} 未知`],
       ['切片断点',`${cp.tiles_done||0}/${cp.tiles_total||0}${cp.wikidata_done?' +WD':''}`]
     ].map(([k,v])=>`<div class="s"><b class="num">${esc(v)}</b>${esc(k)}</div>`).join('');
     const fi=s.fallback_impact||{};
@@ -5010,7 +5342,7 @@ async function loadGeoStations(){
       return;
     }
     tbl.innerHTML=`<div class="hint" style="margin:0 0 6px">匹配 <b class="num">${d.total}</b> 站，显示前 ${list.length} 站</div>
-      <table class="std-tbl"><thead><tr><th>站名 / 电报码</th><th>城市 / 都市圈</th><th>纬度 lat / 经度 lon</th><th>状态 & 质检说明</th><th>重轨距(m) / 枢纽</th><th>操作</th></tr></thead><tbody>`+
+      <table class="std-tbl"><thead><tr><th>站名 / 电报码</th><th>城市 / 都市圈</th><th>纬度 lat / 经度 lon</th><th>状态 & 质检说明</th><th>重轨距(m) / 枢纽</th><th>中转换乘设施</th><th>操作</th></tr></thead><tbody>`+
       list.map(r=>{
         const tc=r.telecode;
         const badgeCls=r.coord_status==='verified'?'real':(r.coord_status==='ok'?'upd':(r.coord_status==='suspect'?'gone':'est'));
@@ -5031,8 +5363,17 @@ async function loadGeoStations(){
             </div>
           </td>
           <td>
+            <select class="inline-edit" data-gf="facility" title="官方设施清单状态；人工保存后作为本机覆盖">
+              <option value="unknown" ${(r.transfer_facility_status||'unknown')==='unknown'?'selected':''}>未知</option>
+              <option value="listed" ${r.transfer_facility_status==='listed'?'selected':''}>官方标注中转换乘</option>
+              <option value="not_listed" ${r.transfer_facility_status==='not_listed'?'selected':''}>官方未标注</option>
+            </select>
+            <small style="display:block;color:var(--muted);margin-top:3px">${r.transfer_facility_source==='manual'?'人工覆盖':(r.transfer_facility_checked_at?'官方 · '+esc(r.transfer_facility_checked_at):'尚未同步')}</small>
+          </td>
+          <td>
             <div style="display:flex;gap:4px">
               <button type="button" class="mini" onclick="saveGeoRow(${escJsArg(tc)})">保存锁定</button>
+              <button type="button" class="mini" onclick="saveFacilityRow(${escJsArg(tc)})">保存设施</button>
               <button type="button" class="mini orange" onclick="nomLookupRow(${escJsArg(tc)})" title="单站低频人工点查（≥1.5s 间隔）">Nominatim点查</button>
             </div>
           </td>
@@ -5059,6 +5400,18 @@ async function saveGeoRow(tc){
     });
     bumpRulesVersion();
     msg('g-msg',`【人工校对】已保存并锁定 ${tc}`);
+    await loadGeoStatus();
+    await loadGeoStations();
+  }catch(e){msg('g-msg',e.message,false);}
+}
+async function saveFacilityRow(tc){
+  const tr=document.querySelector(`tr[data-gtc="${CSS.escape(tc)}"]`);
+  if(!tr)return;
+  const status=tr.querySelector('[data-gf="facility"]').value;
+  try{
+    await post('/api/geo/transfer_facility/'+encodeURIComponent(tc),{status});
+    bumpRulesVersion();
+    msg('g-msg',`【人工覆盖】已保存 ${tc} 的换乘设施状态：${status}`);
     await loadGeoStatus();
     await loadGeoStations();
   }catch(e){msg('g-msg',e.message,false);}
@@ -5124,23 +5477,211 @@ $('g-audit').onclick=async()=>{
     await loadGeoStations();
   }catch(e){msg('g-msg',e.message,false);}
 };
+async function startFacilitySync(force){
+  if(facilityPoll){clearInterval(facilityPoll);facilityPoll=null;}
+  setProg('g-prog',0,1);$('g-log').innerHTML='';$('g-log').className='logbox';
+  msg('g-msg',force?'【换乘设施】正在提交全量刷新任务…':'【换乘设施】正在提交缺失站同步任务…');
+  try{
+    const r=await post('/api/geo/transfer_facilities/start',{force});
+    activeFacilityJob=r.job_id;
+    setCancelBtn('g-facility-cancel',r.job_id,()=>{clearInterval(facilityPoll);facilityPoll=null;activeFacilityJob=null;setProg('g-prog',null);msg('g-msg','【换乘设施】已中断任务',false);});
+    const tick=async()=>{
+      try{
+        const j=await api('/api/jobs/'+r.job_id);
+        renderJobLog($('g-log'),j);setProg('g-prog',j.done,j.total);
+        if(j.status==='running'){
+          const pct=j.total?Math.round(j.done*100/j.total):0;
+          msg('g-msg',`【换乘设施】${j.done}/${j.total} (${pct}%)${etaTxt(j)}${j.current?' — '+j.current:''}`);
+          return;
+        }
+        clearInterval(facilityPoll);facilityPoll=null;activeFacilityJob=null;setCancelBtn('g-facility-cancel',null);setProg('g-prog',null);
+        if(j.status==='cancelled')msg('g-msg',`【换乘设施】任务已停止${actualDurTxt(j.elapsed_sec)}`,false);
+        else if(j.status==='error')msg('g-msg',(j.error||'换乘设施同步失败')+actualDurTxt(j.elapsed_sec),false);
+        else{
+          bumpRulesVersion();
+          const res=j.result||{};
+          msg('g-msg',`【换乘设施完成】请求 ${res.requests||0} 次；标注 ${res.listed||0} 站，未标注 ${res.not_listed||0} 站，未知 ${res.unknown||0} 站${(res.errors||[]).length?'；部分批次失败，详见日志':''}${actualDurTxt(j.elapsed_sec)}`);
+        }
+        await loadGeoStatus();await loadGeoStations();
+      }catch(e){clearInterval(facilityPoll);facilityPoll=null;activeFacilityJob=null;setCancelBtn('g-facility-cancel',null);setProg('g-prog',null);msg('g-msg',e.message,false);}
+    };
+    tick();facilityPoll=setInterval(tick,1000);
+  }catch(e){setProg('g-prog',null);msg('g-msg',e.message,false);}
+}
+$('g-sync-facilities').onclick=()=>startFacilitySync(false);
+$('g-force-facilities').onclick=()=>startFacilitySync(true);
 $('g-st-filter').onchange=loadGeoStations;
 $('g-st-load').onclick=loadGeoStations;
 
 // 换乘组管理
+const GROUP_MEMBER_MODE_META={
+  single:{ph:'站名或电报码，如：上海虹桥',hint:'① 仅该站：精确添加单个车站'},
+  name:{ph:'城市或站名，如：上海',hint:'② 城市名站：点击城市展开市内名站'},
+  string:{ph:'城市，如：上海',hint:'③ 城市+字样：左侧选城市，右侧填站名字样'},
+  mixed:{ph:'搜站名或城市点击累加…',hint:'④ 混合多选：可连续点选车站，或展开城市名站/全市所有站'},
+  all:{ph:'地级市或站名，如：苏州',hint:'⑤ 全市所有站：展开该市归属的全部车站（含下辖郊县站）'}
+};
+let groupMembers=[];
+function groupMemberKey(m){return String(m.telecode||m.name||'').toUpperCase();}
+function renderGroupMemberChips(){
+  const chips=$('grp-members-chips'),clr=$('grp-members-clr');
+  chips.innerHTML=groupMembers.map((m,i)=>`<span class="od-chip" title="${esc(m.city||'')}">${esc(m.name)}<small style="opacity:.7">${esc(m.telecode)}</small><button type="button" data-idx="${i}" title="移除">×</button></span>`).join('')
+    ||'<span class="hint" style="margin:0">尚未选择成员</span>';
+  chips.querySelectorAll('button[data-idx]').forEach(btn=>btn.onclick=()=>{
+    groupMembers.splice(+btn.dataset.idx,1);renderGroupMemberChips();
+  });
+  $('grp-members').value=groupMembers.map(m=>m.telecode).join(',');
+  clr.style.display=groupMembers.length?'':'none';
+}
+function appendGroupMembers(list){
+  const seen=new Set(groupMembers.map(groupMemberKey)),fresh=[];
+  for(const s of list||[]){
+    const name=String(s.name||s.telecode||'').trim();
+    const telecode=String(s.telecode||name).trim().toUpperCase();
+    if(!name||!telecode||seen.has(telecode))continue;
+    seen.add(telecode);fresh.push({name,telecode,city:s.city||''});
+  }
+  if(!fresh.length){msg('grp-msg','没有新增成员');return false;}
+  if(groupMembers.length+fresh.length>30){msg('grp-msg','换乘组最多 30 个车站，请减少选择范围',false);return false;}
+  groupMembers.push(...fresh);renderGroupMemberChips();
+  msg('grp-msg',`已添加 ${fresh.length} 个成员，当前共 ${groupMembers.length} 个`);
+  return true;
+}
 function appendGroupMember(tok){
-  const v=String(tok||'').trim();
-  if(!v)return;
-  const cur=$('grp-members').value.trim().split(/[,，\s]+/).filter(Boolean);
-  if(!cur.some(x=>x.toUpperCase()===v.toUpperCase()))cur.push(v);
-  $('grp-members').value=cur.join(',');
+  if(tok&&typeof tok==='object')return appendGroupMembers([tok]);
+  const v=String(tok||'').trim();if(v)return appendGroupMembers([{name:v,telecode:v}]);
+  return false;
 }
-if($('grp-member-add-btn')){
-  $('grp-member-add-btn').onclick=()=>{
-    const inp=$('grp-member-add');
-    if(inp&&inp.value.trim()){appendGroupMember(inp.value.trim());inp.value='';}
+function initGroupMemberPicker(){
+  const modeSel=$('grp-member-mode'),mainInp=$('grp-member-add'),strInp=$('grp-member-str');
+  const mainWrap=$('grp-member-main-wrap'),strWrap=$('grp-member-str-wrap');
+  const mainBox=document.createElement('div');mainBox.className='ac';mainWrap.appendChild(mainBox);
+  const strBox=document.createElement('div');strBox.className='ac';strWrap.appendChild(strBox);
+  let mainItems=[],mainSel=-1,mainTimer,mainSeq=0,strAll=[],strItems=[],strSel=-1,strSeq=0,strCity='';
+  const hideMain=()=>{mainBox.style.display='none';mainSel=-1;};
+  const hideStr=()=>{strBox.style.display='none';strSel=-1;};
+  acHideHooks.push(hideMain);acHideHooks.push(hideStr);
+  const syncMode=()=>{
+    const m=modeSel.value,meta=GROUP_MEMBER_MODE_META[m];
+    strWrap.style.display=m==='string'?'block':'none';
+    mainInp.placeholder=meta.ph;$('grp-member-hint').textContent=meta.hint;
+    hideMain();hideStr();
   };
+  const resolveAdd=async(q,m)=>{
+    const d=await api(`/api/stations/resolve?q=${encodeURIComponent(q)}&city_mode=${encodeURIComponent(m)}`);
+    if(!d.ok||!d.stations.length)throw new Error(d.error||'未匹配到车站');
+    appendGroupMembers(d.stations);
+  };
+  const pickMain=async it=>{
+    hideMain();
+    if(it.kind==='city_name'||it.kind==='city_all'){
+      await resolveAdd(it.name,it.kind==='city_all'?'all':'name');
+    }else if(it.kind==='city'){
+      mainInp.value=it.name;strInp.value='';strInp.focus();return;
+    }else{
+      appendGroupMembers([it]);
+    }
+    mainInp.value='';mainInp.focus();
+  };
+  const showMain=()=>{
+    if(!mainItems.length){hideMain();return;}
+    mainBox.innerHTML=mainItems.map((s,i)=>{
+      let title=esc(s.name),hint='';
+      if(s.kind==='city_name'){title=`+ 展开城市名站：${esc(s.name)}`;hint='加入市内名站';}
+      else if(s.kind==='city_all'){title=`+ 展开全市所有站：${esc(s.name)}`;hint=`加入全市 ${s.station_count||''} 站`;}
+      else if(s.kind==='city')hint=`城市 · 共 ${s.station_count||''} 站（右侧筛选）`;
+      else hint=esc(s.telecode)+(s.city?' · '+esc(s.city):'');
+      return `<div class="it${i===mainSel?' sel':''}" data-i="${i}"><b>${title}</b><small>${hint}</small></div>`;
+    }).join('');
+    mainBox.style.display='block';
+    mainBox.querySelectorAll('.it').forEach(el=>el.onmousedown=e=>{e.preventDefault();pickMain(mainItems[+el.dataset.i]).catch(err=>msg('grp-msg',err.message,false));});
+  };
+  const refreshMain=async()=>{
+    const m=modeSel.value,q=mainInp.value.trim();
+    if(!q){mainItems=[];hideMain();return;}
+    const mySeq=++mainSeq;
+    try{
+      const qs=m==='string'?'only_cities=1':((m==='name'||m==='all'||m==='mixed')?'include_cities=1':'');
+      let its=await api('/api/stations?q='+encodeURIComponent(q)+(qs?'&'+qs:''));
+      if(mySeq!==mainSeq||mainInp.value.trim()!==q||modeSel.value!==m)return;
+      if(m==='single')its=its.filter(x=>x.kind!=='city');
+      if(m==='name'||m==='all'){
+        its=its.map(it=>it.kind==='city'?{...it,kind:m==='all'?'city_all':'city_name'}:it);
+      }
+      if(m==='mixed'){
+        const expanded=[];
+        for(const it of its){
+          if(it.kind==='city'){
+            expanded.push({name:it.name,kind:'city_name',station_count:it.station_count});
+            if((it.station_count||0)>1)expanded.push({name:it.name,kind:'city_all',station_count:it.station_count});
+          }else expanded.push(it);
+        }
+        its=expanded;
+      }
+      mainItems=its;mainSel=-1;showMain();
+    }catch(_e){}
+  };
+  const addCurrent=async()=>{
+    const m=modeSel.value,q=mainInp.value.trim(),kw=strInp.value.trim();
+    if(!q)throw new Error('请先输入或选择城市/车站');
+    if(m==='string'){
+      if(!kw)throw new Error('请填写站名字样，或从右侧列表点选车站');
+      await resolveAdd(q+':'+kw,'string');
+    }else if(m==='mixed'){
+      await refreshMain();
+      if(!mainItems.length)throw new Error('未匹配到车站或城市');
+      await pickMain(mainItems[0]);
+    }else{
+      await resolveAdd(q,m);
+    }
+  };
+  const renderStr=()=>{
+    const kw=strInp.value.trim();
+    strItems=kw?strAll.filter(x=>x.name.includes(kw)||x.telecode.includes(kw.toUpperCase())):strAll;
+    const shown=strItems.slice(0,25);
+    if(!shown.length){hideStr();return;}
+    strBox.innerHTML=shown.map((s,i)=>`<div class="it${i===strSel?' sel':''}" data-i="${i}"><b>${esc(s.name)}</b><small>${esc(s.telecode)}</small></div>`).join('');
+    strBox.style.display='block';
+    strBox.querySelectorAll('.it').forEach(el=>el.onmousedown=e=>{
+      e.preventDefault();strInp.value=strItems[+el.dataset.i].name;hideStr();
+    });
+  };
+  const refreshStr=async()=>{
+    const city=mainInp.value.trim();
+    if(!city||modeSel.value!=='string'){strAll=[];strItems=[];strCity='';hideStr();return;}
+    if(city===strCity&&strAll.length){renderStr();return;}
+    const mySeq=++strSeq;
+    try{
+      const d=await api(`/api/stations/resolve?q=${encodeURIComponent(city)}&city_mode=all`);
+      if(mySeq!==strSeq||mainInp.value.trim()!==city||modeSel.value!=='string')return;
+      strCity=city;strAll=d.stations||[];renderStr();
+    }catch(_e){}
+  };
+  mainInp.addEventListener('input',()=>{clearTimeout(mainTimer);mainTimer=setTimeout(refreshMain,130);});
+  mainInp.addEventListener('keydown',e=>{
+    if(mainBox.style.display!=='block'||!mainItems.length)return;
+    if(e.key==='ArrowDown'){mainSel=Math.min(mainSel+1,mainItems.length-1);showMain();e.preventDefault();}
+    else if(e.key==='ArrowUp'){mainSel=Math.max(mainSel-1,0);showMain();e.preventDefault();}
+    else if(e.key==='Enter'){pickMain(mainItems[mainSel>=0?mainSel:0]).catch(err=>msg('grp-msg',err.message,false));e.preventDefault();}
+    else if(e.key==='Escape')hideMain();
+  });
+  mainInp.addEventListener('blur',()=>setTimeout(hideMain,150));
+  strInp.addEventListener('focus',()=>{strSel=-1;refreshStr();});
+  strInp.addEventListener('input',()=>{strSel=-1;refreshStr();});
+  strInp.addEventListener('keydown',e=>{
+    if(strBox.style.display!=='block'||!strItems.length)return;
+    if(e.key==='ArrowDown'){strSel=Math.min(strSel+1,Math.min(strItems.length,25)-1);renderStr();e.preventDefault();}
+    else if(e.key==='ArrowUp'){strSel=Math.max(strSel-1,0);renderStr();e.preventDefault();}
+    else if(e.key==='Enter'&&strSel>=0){strInp.value=strItems[strSel].name;hideStr();e.preventDefault();}
+    else if(e.key==='Escape')hideStr();
+  });
+  strInp.addEventListener('blur',()=>setTimeout(hideStr,150));
+  modeSel.addEventListener('change',()=>{mainInp.value='';strInp.value='';strAll=[];strCity='';syncMode();mainInp.focus();});
+  $('grp-member-add-btn').onclick=()=>addCurrent().then(()=>{mainInp.value='';strInp.value='';hideMain();hideStr();mainInp.focus();}).catch(err=>msg('grp-msg',err.message,false));
+  $('grp-members-clr').onclick=()=>{groupMembers=[];renderGroupMemberChips();};
+  syncMode();renderGroupMemberChips();
 }
+initGroupMemberPicker();
 $('grp-mode').onchange=()=>{
   const isStar=$('grp-mode').value==='hub_star';
   $('grp-hub').disabled=!isStar;
@@ -5149,8 +5690,10 @@ $('grp-mode').onchange=()=>{
 function clearGroupForm(){
   $('grp-id').value='';$('grp-name').value='';$('grp-mode').value='full_mesh';
   $('grp-hub').value='';$('grp-hub').disabled=true;$('grp-extra').value='45';
-  $('grp-def-on').checked=true;$('grp-members').value='';$('grp-note').value='';
-  if($('grp-member-add'))$('grp-member-add').value='';
+  $('grp-def-on').checked=true;$('grp-note').value='';
+  $('grp-member-mode').value='name';$('grp-member-add').value='';$('grp-member-str').value='';
+  $('grp-member-mode').dispatchEvent(new Event('change'));
+  groupMembers=[];renderGroupMemberChips();
 }
 $('grp-clear').onclick=clearGroupForm;
 async function loadTransferGroups(){
@@ -5191,7 +5734,8 @@ function editGroup(gid){
   $('grp-hub').value=g.hub_telecode||'';
   $('grp-extra').value=g.default_extra_min!=null?String(g.default_extra_min):'';
   $('grp-def-on').checked=!!g.enabled_by_default;
-  $('grp-members').value=(g.members||[]).map(m=>m.telecode).join(',');
+  groupMembers=(g.members||[]).map(m=>({name:m.name||m.telecode,telecode:m.telecode,city:m.city||''}));
+  renderGroupMemberChips();
   $('grp-note').value=g.note||'';
 }
 async function deleteGroup(gid){
@@ -5203,7 +5747,7 @@ async function deleteGroup(gid){
   }catch(e){msg('grp-msg',e.message,false);}
 }
 $('grp-save').onclick=async()=>{
-  const rawMems=$('grp-members').value.trim().split(/[,，\s]+/).filter(Boolean);
+  const rawMems=groupMembers.map(m=>m.telecode);
   const idVal=$('grp-id').value.trim();
   const exVal=$('grp-extra').value.trim();
   try{
