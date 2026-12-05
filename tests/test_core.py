@@ -658,6 +658,54 @@ class TestCrawlerAndMainStubbed(TempDBTestCase):
         # app.crawler 与 app.main 已内置无三方库兼容层，无需注入临时桩模块
         pass
 
+    def test_search_params_wait_and_limit_validation(self):
+        from app import main as main_mod
+
+        base = dict(date="2026-11-20", max_legs=2, cross_extra=60, frontier_k=None,
+                    prune_level="balanced", max_total_min=None, detour_ratio=None)
+        # min_wait 负数 / max_wait 负数 / max_wait<min_wait / limit 负数 必须拦截
+        for kw in ({"min_wait": -1}, {"max_wait": -1}, {"min_wait": 120, "max_wait": 30}, {"limit": -1}):
+            with self.assertRaises(main_mod.HTTPException):
+                main_mod._validate_search_params(**base, **kw)
+        # 合法值及"不限"哨兵 0 必须通过
+        main_mod._validate_search_params(**base, min_wait=5, max_wait=600, limit=0)
+
+    def test_style_screen_failure_is_retryable(self):
+        from app import main as main_mod
+
+        telecode, date = "AAA", "2026-11-20"
+        main_mod._TRIED_STYLE_SCREENS.clear()
+        with mock.patch.object(main_mod.crawler, "crawl_station_trains", side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                main_mod._ensure_station_style_screen(telecode, date)
+        # 失败后不得残留"已尝试"标记，下次仍可重试
+        self.assertNotIn((str(db.DB_PATH), telecode, date), main_mod._TRIED_STYLE_SCREENS)
+        main_mod._TRIED_STYLE_SCREENS.clear()
+
+    def test_plan_tickets_normalizes_telecode(self):
+        from app import main as main_mod
+
+        with db.tx() as conn:
+            conn.execute("INSERT OR REPLACE INTO stations(telecode,name,city) VALUES('VNP','厦门北','厦门')")
+            conn.execute("INSERT OR REPLACE INTO stations(telecode,name,city) VALUES('AAA','甲站','甲市')")
+        req = main_mod.PlanTicketsReq(legs=[main_mod.PlanLeg(
+            train_no="TN1", train="G1", date="2026-11-20",
+            from_name="", to_name="", from_telecode="vnp", to_telecode="AAA",
+        )])
+        with mock.patch.object(main_mod, "_start_job_thread") as sj:
+            main_mod.plan_tickets(req)
+        # 小写电报码应被规范化为大写标准码（legs[0]["from"]）
+        legs_arg = sj.call_args[1]["args"][2]
+        self.assertEqual(legs_arg[0]["from"], "VNP")
+        self.assertEqual(legs_arg[0]["to"], "AAA")
+        # 不存在的电报码必须报错
+        bad = main_mod.PlanTicketsReq(legs=[main_mod.PlanLeg(
+            train_no="TN1", train="G1", date="2026-11-20",
+            from_name="", to_name="", from_telecode="ZZZ", to_telecode="AAA",
+        )])
+        with self.assertRaises(main_mod.HTTPException):
+            main_mod.plan_tickets(bad)
+
     def test_crawler_cancel_and_maint_hint(self):
         from app import crawler as crawler_mod
 
@@ -2839,6 +2887,19 @@ class TestSchemeCv2(TempDBTestCase):
             'scheduleCondResearch',
         ):
             self.assertNotIn(removed, html_text, f"前端残留已移除控件: {removed}")
+
+    def test_audit_preserves_verified_manual_coords(self):
+        from app import geo
+
+        # 人工确认/录入的坐标即使在 bbox 之外也不得被自动质检降级为 suspect
+        self._seed_station("BJP", "北京", "北京", lat=39.90, lon=116.40, status="verified", src="manual")
+        self._seed_station("OVS", "口岸站", "边境", lat=10.0, lon=150.0, status="verified", src="manual")
+        self._seed_station("BAD", "飞站", "北京", lat=10.0, lon=150.0, status="ok", src="overpass")
+        geo.audit_station_coords()
+        rows = {r["telecode"]: r for r in db.rows("SELECT telecode,coord_status FROM stations")}
+        self.assertEqual(rows["BJP"]["coord_status"], "verified")
+        self.assertEqual(rows["OVS"]["coord_status"], "verified")
+        self.assertEqual(rows["BAD"]["coord_status"], "suspect")
 
 
 class TestMemoryAndInteractiveTreePrune(TempDBTestCase):

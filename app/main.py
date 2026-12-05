@@ -323,15 +323,30 @@ def _station_screen_cached(telecode: str, date: str) -> bool:
 
 
 def _ensure_station_style_screen(telecode: str, date: str) -> bool:
-    """仅当该站当日无大屏入库且未尝试过时抓取一次车站大屏（1次请求覆盖整站全部经由车次车型）。"""
+    """仅当该站当日无大屏入库且未成功抓取过时抓取一次车站大屏（1次请求覆盖整站全部经由车次车型）。"""
     if _station_screen_cached(telecode, date):
         return False
     k = (str(db.DB_PATH), telecode, date)
+    # WHY: 抓取失败若也标记为"已尝试"，会在进程内永久跳过该站该日，车型信息一直缺失且无法重试。
+    # 只有在抓取成功（库中出现大屏记录）后才记入该集合。
+    try:
+        crawler.crawl_station_trains(telecode, date)
+    except Exception:
+        with _style_tried_lock:
+            _TRIED_STYLE_SCREENS.discard(k)
+        raise
+    if not db.rows(
+        "SELECT 1 FROM station_trains WHERE station_telecode=? AND station_train_date=? LIMIT 1",
+        (telecode, date),
+    ):
+        # 抓取返回但无有效记录（如空大屏）：不标记成功，允许后续重试
+        with _style_tried_lock:
+            _TRIED_STYLE_SCREENS.discard(k)
+        return False
     with _style_tried_lock:
         if len(_TRIED_STYLE_SCREENS) > 5000:
             _TRIED_STYLE_SCREENS.clear()
         _TRIED_STYLE_SCREENS.add(k)
-    crawler.crawl_station_trains(telecode, date)
     return True
 
 
@@ -1572,10 +1587,21 @@ def _validate_search_params(date: str, max_legs: int, cross_extra: int,
                             transit_proximity_m: int = geo.DEFAULT_TRANSIT_PROXIMITY_M,
                             fallback_ungeocoded: bool = False,
                             tree_prune_mode: str = "off",
-                            province_mode: str = "off"):
+                            province_mode: str = "off",
+                            min_wait: int | None = None,
+                            max_wait: int | None = None,
+                            limit: int | None = None):
     _check_date(date)
     if max_legs < 1 or max_legs > 6:
         raise HTTPException(400, "max_legs 必须在 1-6 之间")
+    if min_wait is not None and min_wait < 0:
+        raise HTTPException(400, "min_wait 不能为负数")
+    if max_wait is not None and max_wait < 0:
+        raise HTTPException(400, "max_wait 不能为负数")
+    if min_wait is not None and max_wait is not None and max_wait < min_wait:
+        raise HTTPException(400, "max_wait 不能小于 min_wait")
+    if limit is not None and limit < 0:
+        raise HTTPException(400, "limit 不能为负数（0 表示不限）")
     if cross_extra < 0 or cross_extra > 360:
         raise HTTPException(400, "cross_extra 必须在 0-360 之间")
     if cross_radius_km < 0 or cross_radius_km > geo.MAX_CROSS_RADIUS_KM:
@@ -1651,6 +1677,7 @@ def transfers(from_station: str, to_station: str, date: str,
         transit_proximity_m=transit_proximity_m,
         fallback_ungeocoded=fallback_ungeocoded,
         province_mode=province_mode,
+        min_wait=min_wait, max_wait=max_wait, limit=limit,
     )
     gids = _parse_group_ids(active_group_ids)
     return _run(
@@ -1845,6 +1872,7 @@ def start_transfers(body: TransferSearchReq):
         fallback_ungeocoded=body.fallback_ungeocoded,
         tree_prune_mode=body.tree_prune_mode,
         province_mode=body.province_mode,
+        min_wait=body.min_wait, max_wait=body.max_wait, limit=body.limit,
     )
     f_mode = body.from_city_mode or body.city_mode
     t_mode = body.to_city_mode or body.city_mode
@@ -2253,8 +2281,14 @@ def plan_tickets(body: PlanTicketsReq):
         _check_date(l.date)
         fs = db.resolve_station(l.from_telecode) if l.from_telecode else db.resolve_station(l.from_name)
         ts = db.resolve_station(l.to_telecode) if l.to_telecode else db.resolve_station(l.to_name)
-        f = l.from_telecode or (fs or {}).get("telecode")
-        t = l.to_telecode or (ts or {}).get("telecode")
+        # WHY: 显式电报码需规范化为库中的标准码（resolve_station 会 strip+upper），且解析失败必须报错，
+        # 否则 "vnp"/" VNP"/"ZZZ" 会用原始串进查询，静默拿到空余票或被当成合法车站。
+        if l.from_telecode and not fs:
+            raise HTTPException(400, f"无法识别电报码：{l.from_telecode}")
+        if l.to_telecode and not ts:
+            raise HTTPException(400, f"无法识别电报码：{l.to_telecode}")
+        f = (fs or {}).get("telecode")
+        t = (ts or {}).get("telecode")
         if not f or not t:
             raise HTTPException(400, f"无法识别车站：{l.from_name or l.from_telecode} / {l.to_name or l.to_telecode}")
         key = _leg_ident(l)

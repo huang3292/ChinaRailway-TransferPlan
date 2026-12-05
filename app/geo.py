@@ -1138,6 +1138,10 @@ def audit_station_coords(outlier_km: float = 150.0, max_speed_kmh: float = 420.0
         flat, flon = float(r["lat"]), float(r["lon"])
         sources[tc] = r.get("coord_source") or ""
         statuses[tc] = r.get("coord_status") or "ok"
+        # WHY: verified/manual 是人工确认的坐标，与同城离群/超速质检一样不得被自动质检降级。
+        if statuses.get(tc) == "verified" or sources.get(tc) == "manual":
+            coords[tc] = (flat, flon)
+            continue
         if not in_china_bbox(flat, flon):
             issues[tc] = "outside_china_bbox"
             continue
@@ -1172,8 +1176,10 @@ def audit_station_coords(outlier_km: float = 150.0, max_speed_kmh: float = 420.0
             "WHERE lat IS NOT NULL AND lon IS NOT NULL AND coord_status!='verified'"
         )
         if issues:
+            # 双保险：即使 issues 中残留 verified/manual，也不得覆盖人工确认状态
             conn.executemany(
-                "UPDATE stations SET coord_status='suspect', coord_issue=? WHERE telecode=?",
+                "UPDATE stations SET coord_status='suspect', coord_issue=? "
+                "WHERE telecode=? AND coord_status!='verified' AND coord_source!='manual'",
                 [(msg, tc) for tc, msg in issues.items()],
             )
     return {"checked": len(st_rows), "suspect": len(issues)}
