@@ -407,7 +407,9 @@ python3 crawl_geo_coords.py --audit-only        # 仅离线运行多维质检与
   - 引擎 A/B/D 的异站边统一由 `geo.cross_candidates(geo_index, cfg)` 在搜索前物化；引擎 D 反向最短可达时间 `rev_dist`（剪枝下界）通过 `min_possible_cross_extra(geo_index, cfg)` 动态取同站 `0` 与活跃异站边最小额外加时（若存在 `0m` 自定义站对，下界精确降为 `0` 而不致漏解）。
   - 经过 `A → B`（如 `昆山南(苏州) → 安亭北(上海)`）异站换乘抵达 `B` 城后，允许在 `B` 站上车继续走完 `B` 城路线——多程状态剔除「抵达城市」标签避免后续合法同市延伸被误判 `city_loop`（见 §12 第 15 条）。
 - 换乘等待 `wait` 须满足 `min_wait <= wait <= max_wait`；默认 `min_wait=5`、`max_wait=600`。`eff_min = min_wait + effective_extra`。跨天：`n = ceil((到达 + eff_min - 第二程发车) / 1440)` 自动取下一班。实际等待 `<20m` 时，同站方案若官方设施清单 `listed` 显示「极短换乘·谨慎」，`not_listed/unknown` 显示「极限换乘·不推荐」；异站方案不适用同站设施标注。设施状态仅提示，不改变搜索结果。
-- **防死循环与无意义分支硬剪枝**：重复车次（`repeat_train`）、重访出发/已乘车站及过终点后再绕回已乘车站的**过头折返**（`loopback`）、绕回已离开城市（`city_loop`）、刚上车未出城即在同城下一站换乘的**同城内耗空转**（`city_loop` / 首程 `loopback`）、已到目的站后再继续换乘（`passed_dest`）、以及 `dur <= 0` 脏停站边。
+- **防死循环与无意义分支硬剪枝**：重复车次（`repeat_train`）、重访出发/已乘车站及过终点后再绕回已乘车站的**过头折返**（`loopback`）、绕回已离开城市（`city_loop`）、刚上车未出城即在同城下一站换乘的**同城内耗空转**（`city_loop` / 首程 `loopback`）、已到目的站后再继续换乘（`passed_dest`）、以及 `dur <= 0` 脏停站边。**大屏缺 `station_no` 时以绝对到达时刻兜底**（`_ordered` / `_obs_span`），折返守卫不再整体失效；同时此类车次仍按时刻排序进入多程引擎（不再整列车被丢弃）。
+- **无界档内存保护**：`unbounded` 不按总历时/束宽截断，但原始命中元组有 `RAW_RESULTS_HARD_CAP=150000` 硬上限，到顶按总时长瘦身一半，丢弃数计入 `prune_stats["raw_cap"]`（正常量级万级远不触发）。
+- **余票不全不误判停运**：`tickets` 只含抓取成功的 OD；判定“推算方案与实况冲突”时，若该车当天在任意其它 OD 有余票记录则视为开行、不剔除（`_tk_conflict`），仅“该车当天完全无票务记录”才判不开行。
 - **指定枢纽站搜前收窄（`hub_only` / `hub_stations`）**：独立开关，开启后在图搜索阶段（引擎 A/B/D）仅允许经 `MAJOR_HUBS`（31 个直辖市/省会/首府 + 23 个重要干线铁路枢纽，共 54 处）或用户增删后的 `hub_stations` 换乘，拦截数计入 `prune_stats["hub_filter"]`。
 - **车次头与换乘站精确后置过滤（`filter_plans()`）**：`allow_prefixes`/`exclude_prefixes` 按车次头过滤；`include_stations`/`exclude_stations` 通过 `_match_station_tokens` 精确匹配**电报码、完整站名（含可选单后缀`站`）或所属城市名**（不做子串扩散，例如排除「北京南」不扩散到全北京，「南平市」不匹配同城「延平」），多个 `include_stations` 支持 `or`/`and`。该过滤已与图搜索解耦：前端在返回结果后即时本地执行，修改无需重搜；`search()` 响应附带 `station_cities` 与 `city_suffix_stations` 供前端精准复用。
 - **后置过滤组合口径**：各条件组（只含/排除车型头、车次包含、必经/排除换乘站、同异站、席位/时间）之间为

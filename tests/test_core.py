@@ -5193,5 +5193,210 @@ class TestTransferAlgorithmFixes(TempDBTestCase):
         self.assertIn(("G12", "G21", "G31"), chains, "换了车的同枢纽链方案不应被支配剪枝误删")
 
 
+class TestResidualRiskFixes(TempDBTestCase):
+    """第六轮遗留风险项：缺站号折返守卫、余票不全误剔除、无界档命中上限。"""
+
+    def _seed_stations(self, items):
+        with db.tx() as conn:
+            conn.executemany(
+                "INSERT INTO stations(telecode, name, pinyin, short, city) VALUES(?,?,?,?,?)",
+                items,
+            )
+
+    def _screen(self, rows, date="2026-11-21"):
+        with db.tx() as conn:
+            conn.executemany(
+                "INSERT INTO station_trains(station_telecode,station_name,query_date,station_train_code,"
+                "train_no,station_train_date,start_train_date,station_no,arrive_time,start_time,"
+                "arrive_day_diff,start_day_diff,start_station_name,start_station_telecode,"
+                "end_station_name,end_station_telecode) VALUES(?,?,?,?,?,?,?,?,?,?,0,0,?,?,?,?)",
+                [(tc, nm, date, code, tn, date, date, no, arr, dep, ssn, sst, esn, est)
+                 for (tc, nm, code, tn, no, arr, dep, ssn, sst, esn, est) in rows],
+            )
+
+    def _stops(self, rows):
+        with db.tx() as conn:
+            conn.executemany(
+                "INSERT INTO train_stops(train_no,station_train_code,train_date,station_no,"
+                "station_name,telecode,arrive_time,start_time,enabled) VALUES(?,?,?,?,?,?,?,?,1)",
+                rows,
+            )
+
+    def _run_screen_variant(self, rows, from_q, to_q, date="2026-11-21", **kw):
+        with db.tx() as conn:
+            conn.execute("DELETE FROM station_trains")
+        transfer.invalidate_cache()
+        self._screen(rows, date=date)
+        transfer.invalidate_cache()
+        return transfer.search(from_q, to_q, date, **kw)
+
+    def test_ordered_and_span_fall_back_to_clock(self):
+        # 缺 station_no：按绝对分钟时刻排序，不再是“恒 True”
+        a = {"no": None, "dep": 100}
+        b = {"no": None, "arr": 200}
+        self.assertTrue(transfer._ordered(a, b))
+        self.assertFalse(transfer._ordered(b, a))
+        # 站序优先：有号时即使时刻看起来倒挂（跨零点原始数据未归一时会出现）仍按站序
+        self.assertFalse(transfer._ordered({"no": 2, "dep": 200}, {"no": 1, "arr": 100}))
+        # 时刻缺失或完全相等：放行，不误剪
+        self.assertTrue(transfer._ordered({"no": None}, {"no": None}))
+        self.assertTrue(transfer._ordered({"no": None, "dep": 100}, {"no": None, "arr": 100}))
+
+        a = {"key": "A", "no": None, "dep": 100}
+        b = {"key": "C", "no": None, "arr": 400}
+        obs = {
+            "A": a,
+            "B": {"key": "B", "no": None, "arr": 200, "dep": 210},
+            "C": b,
+            "D": {"key": "D", "no": None, "arr": 500, "dep": 500},
+        }
+        mid, after = transfer._obs_span(obs, a, b)
+        self.assertEqual([k for _t, k, _o in mid], ["B"])
+        self.assertEqual(after, ["D"])
+        mid_start, _ = transfer._obs_span(obs, a, b, include_start=True)
+        self.assertEqual([k for _t, k, _o in mid_start], ["A", "B"], "已乘坐区间须含起点站，口径与站号版一致")
+
+        # 站号版：中途/后续集合与时刻版一致
+        a_no = {"key": "A", "no": 1, "dep": 100}
+        b_no = {"key": "C", "no": 3, "arr": 400}
+        obs_no = {
+            "A": a_no,
+            "B": {"key": "B", "no": 2, "arr": 200},
+            "C": b_no,
+            "D": {"key": "D", "no": 4, "arr": 500},
+        }
+        mid_no, after_no = transfer._obs_span(obs_no, a_no, b_no)
+        self.assertEqual([k for _t, k, _o in mid_no], ["B"])
+        self.assertEqual(after_no, ["D"])
+
+    def test_missing_station_no_keeps_screen_guards(self):
+        """大屏缺 station_no 时“换乘前已越过到达站”必须仍被剪，否则会产出坐过站再折回的方案。"""
+        self._seed_stations([
+            ("A1", "甲站", "jz", "jz", "甲市"),
+            ("B1", "乙站", "yz", "yz", "乙市"),
+            ("C1", "丙站", "bz", "bz", "丙市"),
+            ("D1", "丁站", "dz", "dz", "丁市"),
+            ("E1", "戊站", "wz", "wz", "戊市"),
+        ])
+        base = [
+            ("A1", "甲站", "G1", "TN1", 1, "08:00", "08:00", "甲站", "A1", "丁站", "D1"),
+            ("B1", "乙站", "G1", "TN1", 2, "09:00", "09:05", "甲站", "A1", "丁站", "D1"),
+            ("C1", "丙站", "G1", "TN1", 3, "10:00", "10:05", "甲站", "A1", "丁站", "D1"),
+            ("D1", "丁站", "G1", "TN1", 4, "11:00", "11:00", "甲站", "A1", "丁站", "D1"),
+            # G2 从丁站折回丙站再去戊站：配合 T1 坐到丁站即“坐过站再折回”
+            ("D1", "丁站", "G2", "TN2", 1, "12:00", "12:00", "丁站", "D1", "戊站", "E1"),
+            ("C1", "丙站", "G2", "TN2", 2, "13:00", "13:00", "丁站", "D1", "戊站", "E1"),
+            ("E1", "戊站", "G2", "TN2", 3, "14:00", "14:00", "丁站", "D1", "戊站", "E1"),
+        ]
+        null_rows = [(r[0], r[1], r[2], r[3], None) + r[5:] for r in base]
+
+        with_no = self._run_screen_variant(base, "甲站", "丙站", min_wait=5, max_wait=600,
+                                           max_legs=2, allow_cross_station=False)
+        without_no = self._run_screen_variant(null_rows, "甲站", "丙站", min_wait=5, max_wait=600,
+                                              max_legs=2, allow_cross_station=False)
+        self.assertEqual({p["legs"][0]["train"] for p in with_no["direct"]}, {"G1"})
+        self.assertEqual({p["legs"][0]["train"] for p in without_no["direct"]}, {"G1"})
+        self.assertGreater(with_no["prune_stats"]["passed_dest"], 0)
+        self.assertEqual(
+            without_no["prune_stats"]["passed_dest"], with_no["prune_stats"]["passed_dest"],
+            "缺站号与有站号的折返剪枝次数必须一致",
+        )
+        self.assertEqual(
+            [tuple(l["train"] for l in p["legs"]) for p in without_no["transfers"]],
+            [tuple(l["train"] for l in p["legs"]) for p in with_no["transfers"]],
+        )
+        self.assertEqual(without_no["transfers"], [], "不得产出 甲→丁→丙 的坐过站折回方案")
+
+    def test_missing_station_no_keeps_multi_leg_services(self):
+        """缺 station_no 的车次仍须进入多程引擎，不能整列车被 _load_services 丢弃。"""
+        self._seed_stations([
+            ("S1", "起点", "qd", "qd", "起市"),
+            ("A1", "中转一", "z1", "z1", "中一市"),
+            ("B1", "中转二", "z2", "z2", "中二市"),
+            ("T1", "终点", "zd", "zd", "终市"),
+        ])
+        base = [
+            ("S1", "起点", "G1", "TN1", 1, "08:00", "08:00", "起点", "S1", "中转一", "A1"),
+            ("A1", "中转一", "G1", "TN1", 2, "09:00", "09:00", "起点", "S1", "中转一", "A1"),
+            ("A1", "中转一", "G2", "TN2", 1, "10:00", "10:00", "中转一", "A1", "中转二", "B1"),
+            ("B1", "中转二", "G2", "TN2", 2, "11:00", "11:00", "中转一", "A1", "中转二", "B1"),
+            ("B1", "中转二", "G3", "TN3", 1, "12:00", "12:00", "中转二", "B1", "终点", "T1"),
+            ("T1", "终点", "G3", "TN3", 2, "13:00", "13:00", "中转二", "B1", "终点", "T1"),
+        ]
+        null_rows = [(r[0], r[1], r[2], r[3], None) + r[5:] for r in base]
+        kw = dict(min_wait=5, max_wait=600, max_legs=3, allow_cross_station=False,
+                  prune_level="unbounded")
+        with_no = self._run_screen_variant(base, "起点", "终点", **kw)
+        without_no = self._run_screen_variant(null_rows, "起点", "终点", **kw)
+        chain = ("G1", "G2", "G3")
+        self.assertIn(chain, {tuple(l["train"] for l in p["legs"]) for p in with_no["transfers"]})
+        self.assertIn(chain, {tuple(l["train"] for l in p["legs"]) for p in without_no["transfers"]},
+                      "缺站号不应让该车次从多程服务集合中消失")
+        self.assertEqual(
+            [tuple(l["train_no"] for l in p["legs"]) for p in without_no["transfers"]],
+            [tuple(l["train_no"] for l in p["legs"]) for p in with_no["transfers"]],
+        )
+
+    def test_tk_conflict_requires_whole_day_absence(self):
+        """余票列表不完整时，不能因“本 OD 缺该车”就把实际开行的推算方案当停运剔除。"""
+        real_tk = {("A1", "B1", "2026-11-20"): {"G1"}}
+        day = {"2026-11-20": {"G1", "G9"}}
+        self.assertFalse(transfer._tk_conflict("G1", ("A1", "B1", "2026-11-20"), real_tk, day))
+        # 本 OD 没抓到，但该车当天在别处有票 → 车是开行的
+        self.assertFalse(transfer._tk_conflict("G9", ("A1", "B1", "2026-11-20"), real_tk, day))
+        # 该车当天完全查无票务记录 → 可判不开行
+        self.assertTrue(transfer._tk_conflict("G7", ("A1", "B1", "2026-11-20"), real_tk, day))
+        # 该 OD 本身没有余票数据 → 无从判定
+        self.assertFalse(transfer._tk_conflict("G7", ("A1", "C1", "2026-11-20"), real_tk, day))
+
+    def test_date_cache_collects_day_ticket_trains(self):
+        with db.tx() as conn:
+            conn.executemany(
+                "INSERT INTO tickets(train_no,station_train_code,train_date,from_telecode,to_telecode,"
+                "from_station_no,to_station_no,seat_types,seats,can_web_buy) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                [
+                    ("T1", "G1", "2026-11-20", "A1", "B1", "01", "02", "ze", '{"ze":"有"}', "Y"),
+                    ("T1", "G1", "2026-11-20", "A1", "C1", "01", "03", "ze", '{"ze":"有"}', "Y"),
+                    ("T2", "G2", "2026-11-21", "A1", "B1", "01", "02", "ze", '{"ze":"无"}', "Y"),
+                ],
+            )
+        entry = transfer._get_date_cache((987654,), "2026-11-20", {})
+        self.assertEqual(entry["tk_day_trains"]["2026-11-20"], {"T1"}, "按日期汇总全 OD 车次，供误剔保护使用")
+        # 与 _seat_map 的 `train_date >= 查询日` 口径一致：跨天接续会带入次日余票
+        self.assertEqual(entry["tk_day_trains"]["2026-11-21"], {"T2"})
+
+    def test_unbounded_raw_results_hard_cap(self):
+        """unbounded 档不做时间/束宽截断，但必须有内存硬上限并计入 raw_cap 诊断。"""
+        self._seed_stations([
+            ("S1", "起点", "qd", "qd", "起市"),
+            ("A1", "中转", "zz", "zz", "中市"),
+            ("B1", "中转二", "z2", "z2", "中二市"),
+            ("C1", "中转三", "z3", "z3", "中三市"),
+            ("T1", "终点", "zd", "zd", "终市"),
+        ])
+        self._stops([
+            ("M1", "M1", "2026-11-21", 1, "起点", "S1", "----", "08:00"),
+            ("M1", "M1", "2026-11-21", 2, "中转", "A1", "08:30", "08:30"),
+            ("M2", "M2", "2026-11-21", 1, "中转", "A1", "----", "09:00"),
+            ("M2", "M2", "2026-11-21", 2, "中转二", "B1", "09:30", "09:30"),
+            ("M3", "M3", "2026-11-21", 1, "中转", "A1", "----", "09:05"),
+            ("M3", "M3", "2026-11-21", 2, "中转二", "B1", "09:35", "09:35"),
+            ("M4", "M4", "2026-11-21", 1, "中转", "A1", "----", "09:10"),
+            ("M4", "M4", "2026-11-21", 2, "中转三", "C1", "09:40", "09:40"),
+            ("M5", "M5", "2026-11-21", 1, "中转二", "B1", "----", "10:00"),
+            ("M5", "M5", "2026-11-21", 2, "终点", "T1", "10:30", "10:30"),
+            ("M6", "M6", "2026-11-21", 1, "中转三", "C1", "----", "10:20"),
+            ("M6", "M6", "2026-11-21", 2, "终点", "T1", "10:50", "10:50"),
+        ])
+        transfer.invalidate_cache()
+        with mock.patch.object(transfer, "RAW_RESULTS_HARD_CAP", 2):
+            res = transfer.search("起点", "终点", "2026-11-21", min_wait=5, max_wait=600,
+                                  max_legs=3, prune_level="unbounded",
+                                  allow_cross_station=False, limit=0)
+        self.assertGreater(res["prune_stats"]["raw_cap"], 0, "超过硬上限必须计入 raw_cap")
+        self.assertLessEqual(len(res["transfers"]), 2, "瘦身后原始命中不得超过上限")
+        self.assertTrue(res["transfers"], "上限保护不应把方案全部清空")
+
+
 if __name__ == "__main__":
     unittest.main()

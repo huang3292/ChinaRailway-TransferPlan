@@ -219,6 +219,25 @@ def _seat_map(target_date: str | None = None) -> tuple[dict, dict, dict, dict]:
     return out, real_tk, direct_tickets, tk_aux
 
 
+def _tk_conflict(train_no: str, key: tuple, real_tk: dict, tk_day_trains: dict | None) -> bool:
+    """该车在该 OD 当日余票里缺失时，是否可据此判定“当日不开行”。
+
+    WHY: `tickets` 只保存抓取成功的 OD（分页截断、单 OD 失败都会留下“不完整列表”）。
+    把“本 OD 没有该车”直接当作停运，会静默剔除由大屏平移/时刻表推算而来、实际开行
+    的方案。这里补一条正向证据：该车当天在任意其它 OD 已有余票记录即证明其开行，
+    只有“该车当天完全查无票务记录”时才允许判定为不开行。
+    """
+    if key not in real_tk:
+        return False
+    if train_no in real_tk[key]:
+        return False
+    if tk_day_trains:
+        day = tk_day_trains.get(key[2])
+        if day and train_no in day:
+            return False
+    return True
+
+
 _style_cache = {"ver": None, "map": {}, "meta": {}}
 
 
@@ -715,7 +734,73 @@ def _load_screen(train_filter: set[str] | None = None, cancel_event=None) -> dic
 
 
 def _ordered(a: dict, b: dict) -> bool:
-    return a.get("no") is None or b.get("no") is None or a["no"] < b["no"]
+    """同一开行实例内 a 是否严格早于 b。
+
+    WHY: 大屏部分接口行不返回 station_no（真实样本多数有号，但缺号并非异常）。原实现
+    任一为 None 就恒返回 True，缺号时“换乘前已越过到达站”“过头折返”等守卫整体失效，
+    可能产出先越过终点再折回的方案。obs 内 arr/dep 已按始发日累加为绝对分钟，缺号时
+    可安全退化为时刻序；仅当时刻也缺失或完全相等时放行（不剪）。
+    """
+    na, nb = a.get("no"), b.get("no")
+    if na is not None and nb is not None:
+        return na < nb
+    ta = a.get("dep")
+    if ta is None:
+        ta = a.get("arr")
+    tb = b.get("arr")
+    if tb is None:
+        tb = b.get("dep")
+    if ta is None or tb is None or ta == tb:
+        return True
+    return ta < tb
+
+
+def _obs_span(obs: dict, a: dict, b: dict, include_start: bool = False):
+    """(a→b 之间的中途停站, b 之后的后续停站)，优先站序、缺站号时退化时刻序。
+
+    WHY: 站区间判定（已越过目标站 / 下车后折回已走过站 / 途经已离开城市）原来只在
+    a、b 都有 station_no 时才执行，缺号即整块跳过。这里保留站序为主口径，缺号时用
+    obs 内绝对分钟时刻的同一开区间兜底，保证缺号仅降低精度、不放大解空间形状。
+    返回项为 ((no_or_min, key, obs), ...)；after 为 b 之后各站的 key 列表。
+    """
+    na, nb = a.get("no"), b.get("no")
+    if na is not None and nb is not None:
+        mid = sorted(
+            ((o["no"], k, o) for k, o in obs.items()
+             if o.get("no") is not None
+             and (o["no"] >= na if include_start else o["no"] > na)
+             and o["no"] < nb),
+            key=lambda x: x[0],
+        )
+        after = [k for k, o in obs.items() if o.get("no") is not None and o["no"] > nb]
+        return mid, after
+    lo = a.get("dep")
+    if lo is None:
+        lo = a.get("arr")
+    hi = b.get("arr")
+    if hi is None:
+        hi = b.get("dep")
+    if lo is None or hi is None:
+        return [], []
+    mid, after = [], []
+    for k, o in obs.items():
+        if o is b:
+            continue
+        t = o.get("arr")
+        if t is None:
+            t = o.get("dep")
+        if t is None:
+            continue
+        if o is a:
+            if include_start:
+                mid.append((t, k, o))
+            continue
+        if (t >= lo if include_start else t > lo) and t < hi:
+            mid.append((t, k, o))
+        elif t > hi:
+            after.append(k)
+    mid.sort(key=lambda x: x[0])
+    return mid, after
 
 
 def _dep_keys(key, name, available, cities, exclude=frozenset(), allow_cross=True):
@@ -1451,22 +1536,22 @@ def _search_screen(trains, fkeys, tkeys, day_min, query_date, min_wait, max_wait
                 forbidden = before_from | {sk}
                 passed_canon = {tele_of.get(k2, k2) for k2 in before_from}
                 ride_cities = {from_city}
-                if so.get("no") is not None and fo.get("no") is not None:
-                    passed = {k2 for k2, o2 in t["obs"].items()
-                              if o2.get("no") is not None and fo["no"] <= o2["no"] < so["no"]}
-                    if passed & tkeys:
-                        _add_prune(prune_stats, "passed_dest")
-                        continue  # 换乘前已越过到达站，属于折返
-                    forbidden |= passed
-                    passed_canon |= {tele_of.get(k2, k2) for k2 in passed}
-                    # WHY: 第一程途经的城市同样属于“已脱离”，第二程再回到这些城市即为绕圈。
-                    # 时刻表引擎用 seen_cities（含全部途经站与其城市）判定，大屏引擎此前只封始发市，
-                    # 导致同一 OD 在两个引擎下结论相反、绕圈方案仅因被大屏引擎先找到而存活。
-                    ride_cities |= {
-                        _city_of_key(k2, o2.get("name"), city_of, tele_of)
-                        for k2, o2 in t["obs"].items()
-                        if o2.get("no") is not None and fo["no"] <= o2["no"] <= so["no"]
-                    }
+                # 已乘坐区间 [fo, so) 的途经站（含 fo 自身）；缺站号时按绝对时刻兜底，
+                # 避免“换乘前已越过到达站”与绕城判定在缺号数据上整体失效。
+                passed_mid, _after = _obs_span(t["obs"], fo, so, include_start=True)
+                passed = {k2 for _t2, k2, _o2 in passed_mid}
+                if passed & tkeys:
+                    _add_prune(prune_stats, "passed_dest")
+                    continue  # 换乘前已越过到达站，属于折返
+                forbidden |= passed
+                passed_canon |= {tele_of.get(k2, k2) for k2 in passed}
+                # WHY: 第一程途经的城市同样属于“已脱离”，第二程再回到这些城市即为绕圈。
+                # 时刻表引擎用 seen_cities（含全部途经站与其城市）判定，大屏引擎此前只封始发市，
+                # 导致同一 OD 在两个引擎下结论相反、绕圈方案仅因被大屏引擎先找到而存活。
+                ride_cities |= {
+                    _city_of_key(k2, o2.get("name"), city_of, tele_of)
+                    for _t2, k2, o2 in passed_mid
+                }
                 s_city = _city_of_key(sk, so.get("name"), city_of, tele_of)
                 closed_cities = ride_cities - {s_city}
                 dep_edges = _dep_edges(sk, so.get("name"), available, cities, geo_index, cross_cfg,
@@ -1514,39 +1599,28 @@ def _search_screen(trains, fkeys, tkeys, day_min, query_date, min_wait, max_wait
                                 _add_prune(prune_stats, "loopback")
                                 continue
                             # 第二程重新经过出发站/第一程走过的站 = 无意义折返
-                            if bs.get("no") is not None and bt.get("no") is not None:
-                                if any(k2 in forbidden and o2.get("no") is not None
-                                       and bs["no"] < o2["no"] <= bt["no"] for k2, o2 in b["obs"].items()):
-                                    _add_prune(prune_stats, "loopback")
-                                    continue
-                                # 过头折返：第二程在目的站之后又折回第一程已走过的站 → 全程成环
-                                if any(k2 in forbidden and o2.get("no") is not None
-                                       and o2["no"] > bt["no"] for k2, o2 in b["obs"].items()):
-                                    _add_prune(prune_stats, "loopback")
-                                    continue
-                                # 第二程途经已离开的前序城市非终点站，或离开接驳市后再绕回接驳市 → 绕圈折返
-                                mid_obs = sorted(
-                                    (
-                                        (o2["no"], k2, o2)
-                                        for k2, o2 in b["obs"].items()
-                                        if o2.get("no") is not None and bs["no"] < o2["no"] < bt["no"]
-                                    ),
-                                    key=lambda item: item[0],
-                                )
-                                left_dk_city = False
-                                looped_city = False
-                                for _no2, k2, o2 in mid_obs:
-                                    c2 = _city_of_key(k2, o2.get("name"), city_of, tele_of)
-                                    if k2 not in tkeys and (
-                                        c2 in eff_closed_cities or (left_dk_city and c2 == dk_city)
-                                    ):
-                                        looped_city = True
-                                        break
-                                    if c2 != dk_city:
-                                        left_dk_city = True
-                                if looped_city:
-                                    _add_prune(prune_stats, "city_loop")
-                                    continue
+                            # 站序优先；缺 station_no 时按绝对时刻兜底（见 _obs_span），
+                            # 否则整块折返/绕城守卫会因缺号被静默跳过。
+                            mid_obs, after_keys = _obs_span(b["obs"], bs, bt)
+                            if any(k2 in forbidden for _t2, k2, _o2 in mid_obs) or any(
+                                k2 in forbidden for k2 in after_keys
+                            ):
+                                _add_prune(prune_stats, "loopback")
+                                continue
+                            left_dk_city = False
+                            looped_city = False
+                            for _no2, k2, o2 in mid_obs:
+                                c2 = _city_of_key(k2, o2.get("name"), city_of, tele_of)
+                                if k2 not in tkeys and (
+                                    c2 in eff_closed_cities or (left_dk_city and c2 == dk_city)
+                                ):
+                                    looped_city = True
+                                    break
+                                if c2 != dk_city:
+                                    left_dk_city = True
+                            if looped_city:
+                                _add_prune(prune_stats, "city_loop")
+                                continue
                             total_min = bt["arr"] + n * 1440 - a_dep
                             if max_total_min and total_min > max_total_min:
                                 _add_prune(prune_stats, "total_time")
@@ -1710,7 +1784,8 @@ def _search_timetable(trains, fkeys, tkeys, base, min_wait, max_wait, prices, se
                       cross_extra=60, cancel_event=None, prune_cfg=None, prune_stats=None,
                       sub_cb=None, sub_cap: int = 100, real_tk=None, n2c=None, init_best_min=None,
                       need_transfers=True, geo_index=None, cross_cfg=None, truncation_out=None,
-                      tk_aux=None, fig_by_no=None, fig_by_code=None, empty_screen_days=None):
+                      tk_aux=None, fig_by_no=None, fig_by_code=None, empty_screen_days=None,
+                      tk_day_trains=None):
     prune_cfg = prune_cfg or {}
     hub_tokens = prune_cfg.get("hub_tokens") or []
     allow_cross = prune_cfg.get("allow_cross_station", True)
@@ -1772,7 +1847,7 @@ def _search_timetable(trains, fkeys, tkeys, base, min_wait, max_wait, prices, se
         if not ftc or not ttc:
             return False
         key = (ftc, ttc, dep_date_str)
-        if key not in real_tk or train_no in real_tk[key]:
+        if not _tk_conflict(train_no, key, real_tk, tk_day_trains):
             return False
         if tk_aux and _resolve_live_ticket(
             train_no, code, ftc, ttc, dep_date_str, _hm_of(a["dep"]), _hm_of(b["arr"]), tk_aux, style_map=style_map
@@ -2144,6 +2219,9 @@ def _search_timetable(trains, fkeys, tkeys, base, min_wait, max_wait, prices, se
 # ---------- 多程换乘（3 程及以上，每日开行假设） ----------
 MAX_TOTAL_MIN = 2880   # 总行程上限（分钟，48 小时），防止组合爆炸
 FRONTIER_K = 8         # 每个站每层保留的最优到达状态数（剪枝）
+# unbounded 帧不按时间/束宽截断，命中数随车次密度线性增长（数百车次 × 4 程可达十万级）。
+# 这里只做内存保护：到顶时按总时长排序保留前一半，最差方案先出局，正常量级远不触发。
+RAW_RESULTS_HARD_CAP = 150_000
 
 
 def _load_services(screen: dict, tt: list, cancel_event=None) -> list[dict]:
@@ -2166,11 +2244,18 @@ def _load_services(screen: dict, tt: list, cancel_event=None) -> list[dict]:
         tn = run[0]
         if tn in seen:
             continue
+        # WHY: 原实现要求每站都有 station_no，否则整列车被排除在多程引擎之外——大屏缺号
+        # （部分接口行不返回 station_no）会让该车次彻底不可换乘，比折返守卫失效更严重。
+        # 缺号时按绝对到达时刻排序，与站序口径等价。
         obs = [o for o in t["obs"].values()
-               if o.get("no") is not None and (o.get("dep") is not None or o.get("arr") is not None)]
+               if o.get("dep") is not None or o.get("arr") is not None]
         if len(obs) < 2:
             continue
-        obs.sort(key=lambda o: o["no"])
+        if all(o.get("no") is not None for o in obs):
+            obs.sort(key=lambda o: o["no"])
+        else:
+            obs.sort(key=lambda o: (o["arr"] if o.get("arr") is not None else o["dep"],
+                                    o["dep"] if o.get("dep") is not None else o["arr"]))
         origin = next((o["dep"] for o in obs if o.get("dep") is not None), None)
         if origin is None:
             continue
@@ -2658,7 +2743,8 @@ def _search_multi(services, fkeys, tkeys, base_min, min_wait, max_wait, max_legs
                   geo_index=None, cross_cfg=None, truncation_out=None,
                   result_limit: int = 0, total_out: list | None = None,
                   tree_ctrl: TreePruneController | None = None, tk_aux=None,
-                  fig_by_no=None, fig_by_code=None, empty_screen_days=None) -> list[dict]:
+                  fig_by_no=None, fig_by_code=None, empty_screen_days=None,
+                  tk_day_trains=None) -> list[dict]:
     """BFS 多程换乘，返回 3..max_legs 程的换乘方案（反向可达时间下界剪枝 + 二分时间窗 + Top-K 延迟丰富化 + 交互分支树）。"""
     if max_legs < 3:
         if total_out is not None:
@@ -2924,7 +3010,7 @@ def _search_multi(services, fkeys, tkeys, base_min, min_wait, max_wait, max_legs
             return False
         dep_date = _fmt_epoch(dep_epoch)[:10]
         key = (ftc, ttc, dep_date)
-        if key not in real_tk or sv["train_no"] in real_tk[key]:
+        if not _tk_conflict(sv["train_no"], key, real_tk, tk_day_trains):
             return False
         if tk_aux and _resolve_live_ticket(
             sv["train_no"], sv.get("code"), ftc, ttc, dep_date,
@@ -3416,6 +3502,18 @@ def _search_multi(services, fkeys, tkeys, base_min, min_wait, max_wait, max_legs
 
     # 4) BFS 逐层扩展（全程仅维护整数时间戳与紧凑引用，收敛后再丰富化）
     raw_results = []
+
+    def emit_raw(item) -> None:
+        """收集命中元组；到硬上限时按总时长瘦身一半（见 RAW_RESULTS_HARD_CAP）。"""
+        if len(raw_results) < RAW_RESULTS_HARD_CAP:
+            raw_results.append(item)
+            return
+        keep = max(1, RAW_RESULTS_HARD_CAP // 2)
+        raw_results.sort(key=lambda it: it[0])
+        _add_prune(prune_stats, "raw_cap", len(raw_results) - keep)
+        del raw_results[keep:]
+        raw_results.append(item)
+
     for depth in range(2, max_legs + 1):
         _check_cancel(cancel_event)
         if depth_cb is not None:
@@ -3577,7 +3675,7 @@ def _search_multi(services, fkeys, tkeys, base_min, min_wait, max_wait, max_legs
                                                 _add_prune(prune_stats, "detour")
                                         elif not leg_conflict_raw(sv, st_i, stops[y], dep):
                                             new_trs = state["tr_refs"] + ((state["name"], state["to_tc"], same, wait, dk, dk_name, em),)
-                                            raw_results.append((
+                                            emit_raw((
                                                 total, state["start"], arr_y,
                                                 state["leg_refs"] + ((si, i, y, n),), new_trs,
                                             ))
@@ -3624,7 +3722,7 @@ def _search_multi(services, fkeys, tkeys, base_min, min_wait, max_wait, max_legs
                                                     _add_prune(prune_stats, "detour")
                                             elif not leg_conflict_raw(sv, st_i, b, dep):
                                                 new_trs = state["tr_refs"] + ((state["name"], state["to_tc"], same, wait, dk, dk_name, em),)
-                                                raw_results.append((
+                                                emit_raw((
                                                     total, state["start"], arr_j,
                                                     state["leg_refs"] + ((si, i, j, n),), new_trs,
                                                 ))
@@ -4259,6 +4357,11 @@ def _get_date_cache(ver: tuple, target_date: str, sno_base: dict) -> dict:
 
     prices = _price_map(target_date)
     seats, real_tk, direct_tickets, tk_aux = _seat_map(target_date)
+    # 该日期在余票表里出现过的车次全集（任意 OD）。用于区分“本 OD 没抓到这趟车”与
+    # “这趟车当天根本没开行”：前者不能作为剔除推算方案的依据（见 _tk_conflict）。
+    tk_day_trains: dict[str, set[str]] = {}
+    for (_ftc, _ttc, _td), _tns in real_tk.items():
+        tk_day_trains.setdefault(_td, set()).update(_tns)
     overrides = db.get_conn().execute(
         "SELECT train_no,telecode,station_no FROM train_stops "
         "WHERE telecode IS NOT NULL AND train_date=?",
@@ -4271,7 +4374,8 @@ def _get_date_cache(ver: tuple, target_date: str, sno_base: dict) -> dict:
     else:
         sno = sno_base
     entry = {"prices": prices, "seats": seats, "real_tk": real_tk,
-             "direct_tickets": direct_tickets, "tk_aux": tk_aux, "sno": sno}
+             "direct_tickets": direct_tickets, "tk_aux": tk_aux, "sno": sno,
+             "tk_day_trains": tk_day_trains}
 
     with _CACHE_LOCK:
         if _DATE_CACHE_VER != ver:
@@ -4369,6 +4473,7 @@ def search(from_q: str, to_q: str, date: str,
         "repeat_train": 0, "loopback": 0, "city_loop": 0, "passed_dest": 0,
         "total_time": 0, "detour": 0, "dominated": 0, "frontier": 0,
         "hub_filter": 0, "province_filter": 0, "custom_rule": 0, "user_tree": 0,
+        "raw_cap": 0,
     }
     prune_cfg = {
         "prune_level": prune_level,
@@ -4431,6 +4536,7 @@ def search(from_q: str, to_q: str, date: str,
     prices = d_cache["prices"]
     seats = d_cache["seats"]
     real_tk = d_cache["real_tk"]
+    tk_day_trains = d_cache.get("tk_day_trains") or {}
     direct_tickets = d_cache["direct_tickets"]
     tk_aux = d_cache["tk_aux"]
     sno = d_cache["sno"]
@@ -4489,7 +4595,7 @@ def search(from_q: str, to_q: str, date: str,
             key = (ftc, ttc, dep_date)
             if None in key:
                 continue
-            if key in real_tk and l["train_no"] not in real_tk[key]:
+            if _tk_conflict(l["train_no"], key, real_tk, tk_day_trains):
                 if _resolve_live_ticket(
                     l["train_no"], l.get("train"), ftc, ttc, dep_date,
                     l["depart"][11:16], l["arrive"][11:16], tk_aux, style_map=style_map
@@ -4511,7 +4617,8 @@ def search(from_q: str, to_q: str, date: str,
                                need_transfers=need_transfers,
                                geo_index=geo_index, cross_cfg=cross_cfg, truncation_out=truncation_flag,
                                tk_aux=tk_aux, fig_by_no=g["fig_by_no"], fig_by_code=g["fig_by_code"],
-                               empty_screen_days=g["empty_screen_days"])
+                               empty_screen_days=g["empty_screen_days"],
+                               tk_day_trains=tk_day_trains)
 
     def rank(p):
         return (1 if _plan_not_running(p) else 0,
@@ -4629,6 +4736,7 @@ def search(from_q: str, to_q: str, date: str,
             tree_ctrl=tree_ctrl, tk_aux=tk_aux,
             fig_by_no=g["fig_by_no"], fig_by_code=g["fig_by_code"],
             empty_screen_days=g["empty_screen_days"],
+            tk_day_trains=tk_day_trains,
         )
         extra_multi_unreturned = max(0, multi_total_box[0] - len(multi_res))
         transfers.extend(multi_res)
