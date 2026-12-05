@@ -48,6 +48,10 @@ def invalidate_cache():
 _MIN_RE = re.compile(r"(\d{1,2}):(\d{2})")
 _COLON_DUR_RE = re.compile(r"(\d+):(\d{2})")
 _INF = 10**9
+# 相邻停站时刻倒挂超过该阈值才判定为“跨天”。真正的跨零点会在 1440 附近倒挂（如 23:50 → 00:10 倒挂 1420 分钟，
+# 20:00 → 次日 08:00 倒挂 720 分钟），而 12306 偶发的“早发晚到”记录只有几分钟倒挂；若一律 +1440，
+# 会把整列后半程推后整整一天。阈值取 600 分钟，可覆盖“间隔不超过 14 小时”的正常跨天段。
+DAY_ROLL_MIN = 600
 _intern = sys.intern
 
 
@@ -695,6 +699,18 @@ def _load_screen(train_filter: set[str] | None = None, cancel_event=None) -> dic
             eo.setdefault("code", t.get("end_code") or t["code"])
             if eo.get("no") is None and t.get("max_no") is not None and t["end_key"] != t["start_key"]:
                 eo["no"] = t["max_no"] + 1
+        # WHY: 桥接/推导出来的停站没有自己的车次号，leg() 会退到 t["code"]（该 run 首行编号）。
+        # 改号车（Z126/Z127）首行编号可能不是该段的编号，会让车型前缀过滤与“同车判重”判错。
+        # 按站序就近取已观测停站的车次号，比“任意首行”更可信。
+        coded = sorted((o["no"], o["code"]) for o in t["obs"].values()
+                       if o.get("code") and o.get("no") is not None)
+        for o in t["obs"].values():
+            if o.get("code"):
+                continue
+            if o.get("no") is not None and coded:
+                o["code"] = min(coded, key=lambda nc: abs(nc[0] - o["no"]))[1]
+            else:
+                o["code"] = t.get("start_code") or t["code"]
     return trains
 
 
@@ -1434,6 +1450,7 @@ def _search_screen(trains, fkeys, tkeys, day_min, query_date, min_wait, max_wait
                     continue
                 forbidden = before_from | {sk}
                 passed_canon = {tele_of.get(k2, k2) for k2 in before_from}
+                ride_cities = {from_city}
                 if so.get("no") is not None and fo.get("no") is not None:
                     passed = {k2 for k2, o2 in t["obs"].items()
                               if o2.get("no") is not None and fo["no"] <= o2["no"] < so["no"]}
@@ -1442,8 +1459,16 @@ def _search_screen(trains, fkeys, tkeys, day_min, query_date, min_wait, max_wait
                         continue  # 换乘前已越过到达站，属于折返
                     forbidden |= passed
                     passed_canon |= {tele_of.get(k2, k2) for k2 in passed}
+                    # WHY: 第一程途经的城市同样属于“已脱离”，第二程再回到这些城市即为绕圈。
+                    # 时刻表引擎用 seen_cities（含全部途经站与其城市）判定，大屏引擎此前只封始发市，
+                    # 导致同一 OD 在两个引擎下结论相反、绕圈方案仅因被大屏引擎先找到而存活。
+                    ride_cities |= {
+                        _city_of_key(k2, o2.get("name"), city_of, tele_of)
+                        for k2, o2 in t["obs"].items()
+                        if o2.get("no") is not None and fo["no"] <= o2["no"] <= so["no"]
+                    }
                 s_city = _city_of_key(sk, so.get("name"), city_of, tele_of)
-                closed_cities = {from_city} if s_city != from_city else set()
+                closed_cities = ride_cities - {s_city}
                 dep_edges = _dep_edges(sk, so.get("name"), available, cities, geo_index, cross_cfg,
                                        exclude=passed_canon, allow_cross=allow_cross,
                                        truncation_out=truncation_out)
@@ -1477,6 +1502,8 @@ def _search_screen(trains, fkeys, tkeys, day_min, query_date, min_wait, max_wait
                         if bn[0] == tn[0] or (a_codes and (a_codes & _train_codes(b_code, is_emu=b_emu))):
                             _add_prune(prune_stats, "repeat_train")
                             continue
+                        # 注：n 由 (x+1439)//1440 取上整，n<0 只是抵消停站自带的跨天偏移
+                        # （如跨天次日 05:00 上车 → n=-1），恒有 wait>=eff_min，属合法接续，不可剪除
                         n = (a_arr_s + eff_min - bs["dep"] + 1439) // 1440
                         wait = bs["dep"] + n * 1440 - a_arr_s
                         if wait > max_wait:
@@ -1606,12 +1633,19 @@ def _load_trains(train_filter: set[str] | None = None, cancel_event=None, sub_cb
             arr = dep
         arr_day = day
         if prev is not None and arr < prev:
-            day += 1
-            arr_day = day
+            if prev - arr >= DAY_ROLL_MIN:
+                day += 1
+                arr_day = day
+            else:
+                # 轻微倒挂属源数据噪声，按“不早于上一站发车”兜底，避免整列车被多推 1440 分钟
+                arr = prev
         if dep is None:
             dep = arr
         elif dep < arr:
-            day += 1
+            if arr - dep >= DAY_ROLL_MIN:
+                day += 1
+            else:
+                dep = arr
         prev = dep
         stops.append({
             "station_no": sno, "station_name": _istr(sname), "telecode": _istr(tc),
@@ -1654,11 +1688,21 @@ def _complete_screen_from_tt(screen: dict, tt: list) -> None:
         # WHY: 大屏与 train_stops 增量抓取经常跨越 7 天调图周期或无 date 字段；by_no 优先精准 train_no、
         # by_route 已按 (code, start_name, end_name) 同向锁定，按相对运行分钟 sd + s["arr"] 补全不受 7 天限制。
         obs = t["obs"]
+        coded = sorted((o["no"], o["code"]) for o in obs.values()
+                       if o.get("code") and o.get("no") is not None)
         for s in src.stops:
             key = s["key"]
             if key in obs:
                 continue
-            obs[key] = {"name": s["station_name"], "telecode": s["telecode"], "no": s["station_no"],
+            no = s["station_no"]
+            # WHY: 补全停站必须带自己的车次号，否则 leg() 会退到 t["code"]（该 run 首行编号，
+            # 无 ORDER BY 时可能是别的站、别的段的号码）。改号车（Z126/Z127）会被贴上错误车次号，
+            # 连带车型前缀过滤与“同车判重”判错。按站序就近取已观测停站的车次号最可信。
+            if no is not None and coded:
+                code = min(coded, key=lambda nc: abs(nc[0] - no))[1]
+            else:
+                code = t.get("start_code") or t.get("code") or src.code
+            obs[key] = {"name": s["station_name"], "telecode": s["telecode"], "no": no, "code": code,
                         "arr": sd + s["arr"], "dep": sd + s["dep"], "bridged": True}
 
 
@@ -2726,6 +2770,8 @@ def _search_multi(services, fkeys, tkeys, base_min, min_wait, max_wait, max_legs
                 by_station_raw.setdefault(st["key"], []).append((st["dep"] % 1440, si, i))
 
     sv_tiers = [m[5] for m in sv_meta]
+    # 末段去重发生在 sv_meta 释放之后，这里单独留一份车次码集合引用供判支配使用
+    sv_code_sets = [m[0] for m in sv_meta]
 
     available = set(by_station_raw)
     by_station = {}
@@ -3869,6 +3915,15 @@ def _search_multi(services, fkeys, tkeys, base_min, min_wait, max_wait, max_legs
             tn = allowed_sv[last_ref[0]]["stops"][last_ref[2]]["name"]
             groups.setdefault((fn, tn), []).append(item)
         kept_raw = []
+
+        def refs_used(l_refs: tuple) -> tuple[frozenset, frozenset]:
+            """末段去重判支配时必须比较已用车次/车次码，否则会把“同枢纽链、换了车”的合法方案剪掉。"""
+            trains = frozenset(allowed_sv[si]["train_no"] for si, _i, _j, _n in l_refs)
+            codes: frozenset = frozenset()
+            for si, _i, _j, _n in l_refs:
+                codes |= sv_code_sets[si]
+            return trains, codes
+
         for grp in groups.values():
             grp.sort(key=lambda it: (refs_not_running(it[3]), len(it[3]), it[2], -it[1]))
             acc = []
@@ -3878,6 +3933,7 @@ def _search_multi(services, fkeys, tkeys, base_min, min_wait, max_wait, max_legs
                 p_hubs, p_same, p_buf = tr_meta(tr_refs)
                 pc = p_cost if p_known else None
                 p_not_running = refs_not_running(l_refs)
+                p_used_trains, p_used_codes = refs_used(l_refs)
                 if any(
                     _dominates(
                         k["lc"], k["start"], k["arr"], k["hubs"],
@@ -3885,6 +3941,8 @@ def _search_multi(services, fkeys, tkeys, base_min, min_wait, max_wait, max_legs
                         len(l_refs), it[1], it[2], p_hubs,
                         p_same, p_buf, pc, p_tier,
                         k_not_running=k["not_running"], p_not_running=p_not_running,
+                        k_used_trains=k["used_trains"], k_used_codes=k["used_codes"],
+                        p_used_trains=p_used_trains, p_used_codes=p_used_codes,
                     )
                     for k in acc
                 ):
@@ -3894,6 +3952,7 @@ def _search_multi(services, fkeys, tkeys, base_min, min_wait, max_wait, max_legs
                     "it": it, "lc": len(l_refs), "start": it[1], "arr": it[2],
                     "hubs": p_hubs, "same": p_same, "buf": p_buf, "cost": pc, "tier": p_tier,
                     "not_running": p_not_running,
+                    "used_trains": p_used_trains, "used_codes": p_used_codes,
                 })
             kept_raw.extend(x["it"] for x in acc)
         final_raw = kept_raw

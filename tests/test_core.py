@@ -5070,5 +5070,128 @@ class TestFifthRoundFixes(TempDBTestCase):
         self.assertNotIn("planCtrl.abort()", html)
 
 
+class TestTransferAlgorithmFixes(TempDBTestCase):
+    """换乘算法层回归：跨天噪声、城市绕回口径、补站车次号、多程末段支配。"""
+
+    def _seed_stations(self, items):
+        with db.tx() as conn:
+            conn.executemany(
+                "INSERT INTO stations(telecode, name, pinyin, short, city) VALUES(?,?,?,?,?)",
+                items,
+            )
+
+    def _stops(self, rows):
+        with db.tx() as conn:
+            conn.executemany(
+                "INSERT INTO train_stops(train_no,station_train_code,train_date,station_no,"
+                "station_name,telecode,arrive_time,start_time,enabled) VALUES(?,?,?,?,?,?,?,?,1)",
+                rows,
+            )
+
+    def _screen(self, rows, date="2026-11-21"):
+        with db.tx() as conn:
+            conn.executemany(
+                "INSERT INTO station_trains(station_telecode,station_name,query_date,station_train_code,"
+                "train_no,station_train_date,start_train_date,station_no,arrive_time,start_time,"
+                "arrive_day_diff,start_day_diff,start_station_name,start_station_telecode,"
+                "end_station_name,end_station_telecode) VALUES(?,?,?,?,?,?,?,?,?,?,0,0,?,?,?,?)",
+                [(tc, nm, date, code, tn, date, date, no, arr, dep, ssn, sst, esn, est)
+                 for (tc, nm, code, tn, no, arr, dep, ssn, sst, esn, est) in rows],
+            )
+
+    def test_load_trains_noise_does_not_shift_whole_run(self):
+        """相邻停站轻微倒挂属源数据噪声，只能兜底到“不早于上站发车”，不能整列车 +1440。"""
+        self._stops([
+            ("TN1", "K1", "2026-11-21", 1, "甲站", "A1", "----", "10:00"),
+            # 到达 09:58 早于上站发车 10:00，倒挂仅 2 分钟
+            ("TN1", "K1", "2026-11-21", 2, "乙站", "B1", "09:58", "10:02"),
+            ("TN1", "K1", "2026-11-21", 3, "丙站", "C1", "12:00", "12:00"),
+            # 对照：20:00 发、次日 08:00 到，倒挂 720 分钟属真实跨天
+            ("TN2", "K2", "2026-11-21", 1, "甲站", "A1", "----", "20:00"),
+            ("TN2", "K2", "2026-11-21", 2, "丁站", "D1", "08:00", "08:00"),
+            ("TN2", "K2", "2026-11-21", 3, "戊站", "E1", "09:00", "09:00"),
+        ])
+        trains = {t.code: t for t in transfer._load_trains()}
+        k1 = trains["K1"].stops
+        self.assertEqual(k1[-1]["arr"] - k1[0]["dep"], 120, "2 分钟噪声不应把全程推后一天")
+        self.assertEqual(k1[1]["arr"], k1[0]["dep"], "噪声站到达应兜底为不早于上站发车")
+        k2 = trains["K2"].stops
+        self.assertEqual(k2[-1]["arr"] - k2[0]["dep"], 780, "真实跨天仍须 +1440")
+
+    def test_screen_engine_prunes_city_loop_like_timetable_engine(self):
+        """第一程途经城市再折回，大屏引擎必须与时刻表引擎结论一致（此前大屏只封始发市）。"""
+        self._seed_stations([
+            ("A1", "甲北", "jb", "jb", "甲市"),
+            ("M1", "中一", "zy", "zy", "中市"),
+            ("M2", "中二", "ze", "ze", "中市"),
+            ("X1", "乙南", "yn", "yn", "乙市"),
+            ("D1", "终一", "zy1", "zy1", "终市"),
+        ])
+        # 第一程 甲北→(途经中市 中一)→乙南；第二程 乙南→(折回中市 中二)→终一
+        self._screen([
+            ("A1", "甲北", "K1", "T1", 1, "08:00", "08:00", "甲北", "A1", "乙南", "X1"),
+            ("M1", "中一", "K1", "T1", 2, "09:00", "09:05", "甲北", "A1", "乙南", "X1"),
+            ("X1", "乙南", "K1", "T1", 3, "11:00", "11:00", "甲北", "A1", "乙南", "X1"),
+            ("X1", "乙南", "K2", "T2", 1, "11:30", "11:30", "乙南", "X1", "终一", "D1"),
+            ("M2", "中二", "K2", "T2", 2, "12:30", "12:35", "乙南", "X1", "终一", "D1"),
+            ("D1", "终一", "K2", "T2", 3, "14:00", "14:00", "乙南", "X1", "终一", "D1"),
+        ])
+        res = transfer.search("甲北", "终一", "2026-11-21", min_wait=10, max_wait=200,
+                              max_legs=2, allow_cross_station=False)
+        self.assertEqual(res["transfers"], [], "大屏引擎不应产出折回已走过城市的绕圈方案")
+        self.assertGreaterEqual((res.get("prune_stats") or {}).get("city_loop", 0), 1)
+
+    def test_bridged_screen_stop_takes_nearest_train_code(self):
+        """时刻表补全的停站必须带自己的车次号，不能退到该 run 任意首行编号（改号车会判错）。"""
+        self._seed_stations([
+            ("J1", "甲站", "j", "j", "甲市"),
+            ("B1", "丙站", "b", "b", "丙市"),
+            ("Y1", "乙站", "y", "y", "乙市"),
+        ])
+        # 先插入乙站行，使该 run 的 t["code"] 成为 Z127
+        self._screen([
+            ("Y1", "乙站", "Z127", "TZ", 3, "11:00", "11:00", "甲站", "J1", "乙站", "Y1"),
+            ("J1", "甲站", "Z126", "TZ", 1, "08:00", "08:00", "甲站", "J1", "乙站", "Y1"),
+        ])
+        self._stops([
+            ("TZ", "Z126", "2026-11-21", 1, "甲站", "J1", "----", "08:00"),
+            ("TZ", "Z127", "2026-11-21", 2, "丙站", "B1", "09:30", "09:35"),
+            ("TZ", "Z127", "2026-11-21", 3, "乙站", "Y1", "11:00", "11:00"),
+        ])
+        screen = transfer._load_screen()
+        self.assertEqual([t["code"] for t in screen.values()], ["Z127"])
+        transfer._complete_screen_from_tt(screen, transfer._load_trains())
+        obs = list(screen.values())[0]["obs"]
+        bridged = obs["B1"]
+        self.assertTrue(bridged.get("bridged"))
+        self.assertEqual(bridged["code"], "Z126", "站序最近的已观测停站车次号应被采用")
+
+    def test_multi_leg_final_dedup_keeps_plan_with_other_train(self):
+        """多程末段去重判支配必须比较已用车次，不能把“同枢纽链、换了车”的合法方案剪掉。"""
+        self._seed_stations([
+            ("A1", "甲北", "jb", "jb", "甲市"),
+            ("H1", "中转一", "z1", "z1", "中一市"),
+            ("H2", "中转二", "z2", "z2", "中二市"),
+            ("D1", "终一", "z3", "z3", "终市"),
+        ])
+        # G11 晚发早到（支配者），G12 早发晚到；两者同枢纽链但车次不同
+        self._stops([
+            ("T1a", "G11", "2026-11-21", 1, "甲北", "A1", "----", "07:20"),
+            ("T1a", "G11", "2026-11-21", 2, "中转一", "H1", "09:00", "09:00"),
+            ("T1b", "G12", "2026-11-21", 1, "甲北", "A1", "----", "07:10"),
+            ("T1b", "G12", "2026-11-21", 2, "中转一", "H1", "09:10", "09:10"),
+            ("T2", "G21", "2026-11-21", 1, "中转一", "H1", "----", "10:00"),
+            ("T2", "G21", "2026-11-21", 2, "中转二", "H2", "12:00", "12:00"),
+            ("T3", "G31", "2026-11-21", 1, "中转二", "H2", "----", "13:00"),
+            ("T3", "G31", "2026-11-21", 2, "终一", "D1", "15:00", "15:00"),
+        ])
+        res = transfer.search("甲北", "终一", "2026-11-21", min_wait=30, max_wait=120,
+                              max_legs=3, prune_level="strict",
+                              allow_cross_station=False, limit=0)
+        chains = {tuple(l["train"] for l in p["legs"]) for p in res["transfers"]}
+        self.assertIn(("G11", "G21", "G31"), chains)
+        self.assertIn(("G12", "G21", "G31"), chains, "换了车的同枢纽链方案不应被支配剪枝误删")
+
+
 if __name__ == "__main__":
     unittest.main()
