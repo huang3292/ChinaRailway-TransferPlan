@@ -429,7 +429,12 @@ def _resolve_live_ticket(
                     exact_tm = [c for c in matched if c[4] == dep_hm and c[5] == arr_hm]
                     if exact_tm:
                         return exact_tm[-1]
-                return matched[-1]
+                # WHY: 同数字段可能对应多趟真实车次（如 K8278/V4278 与另一趟同号车）。
+                # 时刻对不上且候选不唯一时若随手取最后一条，会把别的车次的席别余票挂到本方案上；
+                # 此时跳过该数字段（继续尝试其他数字段/时刻兜底），宁可留空也不串车。
+                if len(matched) == 1:
+                    return matched[0]
+                continue
     if (not code or parsers.is_conv_code(code, is_emu=is_emu)) and dep_hm and arr_hm:
         cands = tk_aux["by_sched"].get((ftc, ttc, dep_date, dep_hm, arr_hm))
         if cands:

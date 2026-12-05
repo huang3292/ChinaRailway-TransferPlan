@@ -205,6 +205,12 @@ def _job_update(job_id: str, **kwargs):
         j = jobs.get(job_id)
         if not j:
             return
+        # WHY: 取消是终态。后台线程在收尾时若无条件写 done，会把用户已取消的任务改回“已完成”，
+        # 前端据此当成有效结果；因此终态之间不允许互相覆盖（cancel_job 自己写 cancelled 除外）。
+        cur_status = j.get("status")
+        new_status = kwargs.get("status")
+        if new_status and new_status != cur_status and cur_status in ("done", "cancelled", "error"):
+            kwargs.pop("status", None)
         # 切换 phase 时重置阶段计时基准，避免“前一轻量阶段耗时”污染后续重量级请求预估
         if "phase" in kwargs and kwargs["phase"] != j.get("phase"):
             j["phase_started_at"] = now
@@ -1063,9 +1069,8 @@ def _route_job(job_id: str, ev: threading.Event, from_q: str, to_q: str, date: s
         _job_update(job_id, phase="screen", total=len(all_tcs))
         # 大屏当日"无任何经由车次"的车站（停办客运如厦门高崎/漳州东、季节性停运如永定仅 K230 汛期不开），
         # 其站名/电报码进此集合；后续区间余票按 OD 端点剔除它们，省去必然为空的查询。
-        # WHY：crawl_station_trains 对空站有两种表征——data 为空列表(parsed==0)，或 data 非列表且
-        # errorMsg 含"无数据/暂无/不存在"(抛 CrawlError)；两者都判为空站。而网络/风控类失败不含这些
-        # 关键词，保守视为"未知"，保留查询以免偶发失败漏掉真实车次（口径同 crawl_all_timetables.py）。
+        # WHY: 权威空站已由 parsers 判定并正常入库（parsed==0），crawl_station_trains 不再为“无数据”
+        # 抛异常；因此这里任何异常都按“未知”处理，避免限流/维护响应把真实车站误剔出查询。
         no_train_stations: list[str] = []
         for tc in all_tcs:
             label = f"车站大屏 {_fmt_station(tc_name.get(tc), tc)}"
@@ -1078,10 +1083,7 @@ def _route_job(job_id: str, ev: threading.Event, from_q: str, to_q: str, date: s
             except CrawlCancelled:
                 raise
             except Exception as e:
-                if any(k in str(e) for k in ("无数据", "暂无", "不存在")):
-                    no_train_stations.append(tc)
-                else:
-                    _job_append(job_id, "errors", f"{label}: {e}")
+                _job_append(job_id, "errors", f"{label}: {e}")
             _job_inc(job_id, "done")
             _job_append(job_id, "log", label)
 

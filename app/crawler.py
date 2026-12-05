@@ -70,7 +70,7 @@ except ImportError:
 
     requests = _RequestsFallback()
 
-from . import db, importer
+from . import db, importer, parsers
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
@@ -391,8 +391,9 @@ class Crawler:
             "POST", f"{MOBILE}/wxxcx/wechat/bigScreen/queryTrainByStation",
             data={"train_start_date": date.replace("-", ""), "train_station_code": telecode})
         if not isinstance(payload.get("data"), list):
-            msg = str(payload.get("errorMsg") or payload.get("messages") or "")
-            if not any(k in msg for k in ("无数据", "暂无", "不存在")):
+            # WHY: 空大屏会删除该站当日车次并标记停运，只有 parsers 判定的“权威空结果”
+            # 才允许继续入库；限流/维护/超时等临时失败必须留档并报错，保留旧数据。
+            if not parsers.station_screen_empty_is_authoritative(payload):
                 self._note_throttled()
                 reason = f"车站大屏返回异常: {str(payload)[:200]}{_maint_hint()}"
                 self._archive_business_error(f"{MOBILE}/wxxcx/wechat/bigScreen/queryTrainByStation",

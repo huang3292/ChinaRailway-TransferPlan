@@ -422,16 +422,13 @@ def run_crawl(
                         raise
                     except Exception as e:
                         err_txt = str(e)
-                        # "无数据/暂无/不存在" 属于合法空站（小站当日无图定停靠），计入已完成避免反复重扫
-                        if any(k in err_txt for k in ("无数据", "暂无", "不存在")):
-                            done_set.add(tc)
-                            fail_set.discard(tc)
-                            summary["screens_crawled"] += 1
-                        else:
-                            ok = False
-                            fail_set.add(tc)
-                            summary["screens_failed"] += 1
-                            logger.err(f"大屏 {name}({tc}) {target_date}: {err_txt}")
+                        # WHY: 权威空站（当日无图定停靠）已由 parsers 判定并在 importer 内正常入库，
+                        # crawl_station_trains 不会再抛异常；此处任何异常都是真失败，不能按错误文案
+                        # 含“无数据/暂无”就计入已完成，否则限流/维护响应会让该站永久不再重扫。
+                        ok = False
+                        fail_set.add(tc)
+                        summary["screens_failed"] += 1
+                        logger.err(f"大屏 {name}({tc}) {target_date}: {err_txt}")
                     tracker.tick(ok)
                     if idx % CHECKPOINT_EVERY == 0:
                         state["done_stations"] = sorted(done_set)

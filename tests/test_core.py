@@ -19,7 +19,9 @@ from app import db, fare, importer, parsers, transfer
 
 class TempDBTestCase(unittest.TestCase):
     def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
+        # WHY: Windows 上 SQLite 连接由 GC 延迟关闭，HTTP 用例的请求/任务线程可能在本用例结束后
+        # 仍短暂持有 .db 文件；ignore_cleanup_errors 让清理失败不把已通过的断言变成 tearDown 错误。
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self._orig_db_path = db.DB_PATH
         db.close_conn()
         db.DB_PATH = Path(self._tmp.name) / "test.db"
@@ -2050,7 +2052,9 @@ class TestNationwideTimetablesAndTicketsAPI(TempDBTestCase):
             if tc == "SHH" and fail_once.pop("SHH", False):
                 raise RuntimeError("临时超时")
             if tc == "XHZ":
-                raise cat.crawler.CrawlError("暂无数据") if hasattr(cat.crawler, "CrawlError") else RuntimeError("暂无数据")
+                # 权威空站（当日无图定停靠）在真实爬虫里由 parsers 判定后正常入库 parsed==0，
+                # 不再以“暂无数据”异常表达；异常一律视为真失败。
+                return {"parsed": 0, "saved": 0}
             with db.tx() as conn:
                 conn.executemany(
                     """INSERT OR REPLACE INTO station_trains(station_telecode,station_name,query_date,station_train_code,train_no,
@@ -4757,6 +4761,126 @@ class TestRailLineInference(TempDBTestCase):
                       'id="cs-scope"', 'id="cs-province"', 'id="cs-start"', '/api/crawl/scope/preview',
                       '当日不开行', 'berthSpecs', '接口未提供'):
             self.assertIn(token, html)
+
+
+class TestDataPipelineAndJobFixes(TempDBTestCase):
+    """数据管道（空大屏/快照替换/迁移回填）与任务终态、余票兜底口径的回归测试。"""
+
+    def _screen(self, rows, err: str = "", station="XMS", date="2026-11-20") -> str:
+        return json.dumps({"data": rows, "errorMsg": err}, ensure_ascii=False)
+
+    def _row(self, code, std, qd="2026-11-20", dep="08:00", arr="08:05", **kw):
+        base = {"station_telecode": "XMS", "station_name": "厦门", "station_train_code": code,
+                "train_no": f"TN{code}", "station_train_date": std, "station_no": 1,
+                "arrive_time": arr, "start_time": dep, "start_station_name": "厦门",
+                "end_station_name": "福州"}
+        base.update(kw)
+        return base
+
+    def test_transient_screen_error_is_not_authoritative_empty(self):
+        # 临时性失败即使文案里带“暂无/无数据”，也只能算抓取失败：不得清库、不得写 empty 覆盖
+        importer.ingest(self._screen([self._row("G1", "2026-11-20")]), "station_screen",
+                        ctx={"station": "XMS", "date": "2026-11-20"}, source="test")
+        self.assertEqual(db.rows("SELECT COUNT(*) c FROM station_trains")[0]["c"], 1)
+
+        bad = json.dumps({"data": None, "errorMsg": "系统繁忙，请稍后重试：暂无数据"}, ensure_ascii=False)
+        with self.assertRaises(ValueError):
+            importer.ingest(bad, "station_screen",
+                            ctx={"station": "XMS", "date": "2026-11-20"}, source="test")
+        self.assertEqual(db.rows("SELECT COUNT(*) c FROM station_trains")[0]["c"], 1)
+        # 覆盖状态必须仍是第一次成功抓取的 ok，不能被临时失败改写成 empty
+        self.assertEqual(db.rows("SELECT status FROM station_screen_coverage")[0]["status"], "ok")
+
+    def test_genuine_empty_clears_cross_midnight_rows(self):
+        # 跨零点车次的 station_train_date 是前一日，但同属当次查询日快照，必须一并清掉
+        importer.ingest(self._screen([self._row("K1", "2026-11-19", dep="23:50", arr="23:55"),
+                                      self._row("G2", "2026-11-20")]), "station_screen",
+                        ctx={"station": "XMS", "date": "2026-11-20"}, source="test")
+        self.assertEqual(db.rows("SELECT COUNT(*) c FROM station_trains")[0]["c"], 2)
+
+        res = importer.ingest(json.dumps({"data": None, "errorMsg": "无数据"}, ensure_ascii=False),
+                              "station_screen", ctx={"station": "XMS", "date": "2026-11-20"}, source="test")
+        self.assertEqual(res["parsed"], 0)
+        self.assertEqual(db.rows("SELECT COUNT(*) c FROM station_trains")[0]["c"], 0)
+        cov = db.rows("SELECT status FROM station_screen_coverage WHERE station_telecode='XMS'")
+        self.assertEqual([c["status"] for c in cov], ["empty"])
+
+    def test_screen_snapshot_replaces_same_query_date_only(self):
+        # 同日重新抓取：消失的车次要清掉；其他查询日的快照不受影响
+        importer.ingest(self._screen([self._row("G1", "2026-11-20"), self._row("G2", "2026-11-20")]),
+                        "station_screen", ctx={"station": "XMS", "date": "2026-11-20"}, source="test")
+        importer.ingest(self._screen([self._row("G9", "2026-11-21")]), "station_screen",
+                        ctx={"station": "XMS", "date": "2026-11-21"}, source="test")
+        importer.ingest(self._screen([self._row("G1", "2026-11-20")]), "station_screen",
+                        ctx={"station": "XMS", "date": "2026-11-20"}, source="test")
+
+        rows = db.rows("SELECT station_train_code,query_date FROM station_trains ORDER BY station_train_code")
+        self.assertEqual([(r["station_train_code"], r["query_date"]) for r in rows],
+                         [("G1", "2026-11-20"), ("G9", "2026-11-21")])
+
+    def test_screen_missing_station_train_date_is_stable(self):
+        # 缺 station_train_date 时退到查询日，避免 NULL 让唯一键失效、每次抓取都累积重复行
+        for _ in range(2):
+            importer.ingest(self._screen([self._row("G1", None)]), "station_screen",
+                            ctx={"station": "XMS", "date": "2026-11-20"}, source="test")
+        rows = db.rows("SELECT station_train_date FROM station_trains")
+        self.assertEqual([r["station_train_date"] for r in rows], ["2026-11-20"])
+
+    def test_pending_backfill_marker_resumes_after_interrupted_migration(self):
+        # 模拟上次迁移中断：列已存在但回填未执行，标记仍留在 settings
+        with db.tx() as conn:
+            conn.execute("""INSERT INTO raw_payloads(api_type,params,source,fetched_at,payload)
+                            VALUES('station_screen',?, 'test','2026-11-20T00:00:00',
+                                   ?)""",
+                         (json.dumps({"station": "XMS", "date": "2026-11-20"}),
+                          self._screen([self._row("G1", "2026-11-20", train_style="CR400AF")])))
+            conn.execute("""INSERT INTO station_trains(station_telecode,station_name,query_date,
+                              station_train_code,train_no,station_train_date,station_no)
+                            VALUES('XMS','厦门','2026-11-20','G1','TNG1','2026-11-20',1)""")
+            conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('pending_backfill_screen','1')")
+
+        db.init_db()
+
+        self.assertEqual(db.rows("SELECT train_style FROM station_trains")[0]["train_style"], "CR400AF")
+        self.assertFalse(db.rows("SELECT 1 FROM settings WHERE key='pending_backfill_screen'"))
+
+    def test_cancelled_job_is_not_overwritten_by_done(self):
+        from app import main as main_mod
+
+        jid, _ev = main_mod._create_job({"status": "running", "done": 0, "total": 1, "errors": []})
+        try:
+            main_mod.cancel_job(jid)
+            main_mod._job_update(jid, status="done", done=1)
+            self.assertEqual(main_mod.jobs[jid]["status"], "cancelled")
+        finally:
+            with main_mod._jobs_lock:
+                main_mod.jobs.pop(jid, None)
+                main_mod._job_cancels.pop(jid, None)
+
+    def test_ticket_digit_fallback_refuses_ambiguous_match(self):
+        rec_a = ("47000K827850", "K8278", "01", "05", "10:00", "12:00", "{}", 1, "", "", "", "")
+        rec_b = ("47000K827851", "K8278", "01", "05", "15:00", "17:00", "{}", 1, "", "", "", "")
+        aux = {"by_exact": {}, "by_sched": {}, "by_digits": {
+            ("8278", "XMS", "SHH", "2026-11-20"): [rec_a, rec_b],
+        }}
+        # 时刻对不上且候选不唯一 -> 不猜，返回 None（界面显示余票未知）
+        self.assertIsNone(transfer._resolve_live_ticket(
+            "47000K827852", "K8278", "XMS", "SHH", "2026-11-20", "11:00", "13:00", aux, style_map={}))
+        # 时刻精确命中 -> 正常返回
+        self.assertEqual(rec_a, transfer._resolve_live_ticket(
+            "47000K827852", "K8278", "XMS", "SHH", "2026-11-20", "10:00", "12:00", aux, style_map={}))
+        # 候选唯一 -> 允许按数字段兜底
+        aux["by_digits"][("8278", "XMS", "SHH", "2026-11-20")] = [rec_a]
+        self.assertEqual(rec_a, transfer._resolve_live_ticket(
+            "47000K827852", "K8278", "XMS", "SHH", "2026-11-20", "11:00", "13:00", aux, style_map={}))
+
+    def test_city_stations_alias_limits_name_mode_scope(self):
+        text = (SAMPLES / "station_name.js").read_text(encoding="utf-8")
+        importer.ingest(text, "stations", source="test")
+        hlbe = {s["name"] for s in db.city_stations("呼伦贝尔")}
+        self.assertEqual(hlbe, {"海拉尔"})
+        yb = {s["name"] for s in db.city_stations("延边")}
+        self.assertEqual(yb, {"延吉", "延吉西"})
 
 
 if __name__ == "__main__":

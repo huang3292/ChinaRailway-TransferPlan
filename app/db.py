@@ -301,8 +301,15 @@ def tx(bump: bool = True):
 
 
 def init_db():
+    pending: set[str] = set()
     with _write_lock, tx() as conn:
         conn.executescript(SCHEMA)
+        # 上一次迁移若在回填前中断，标记会留在 settings 里，本次必须补做回填
+        pending = {
+            r[0] for r in conn.execute(
+                "SELECT key FROM settings WHERE key IN "
+                "('pending_backfill_screen','pending_backfill_tickets')")
+        }
         # WHY: CREATE TABLE IF NOT EXISTS 不会给旧 raw_payloads 补列；必须显式迁移，
         # 否则历史留档仍可读取，但新响应无法记录 HTTP 状态、响应头与失败原因。
         raw_cols = {r[1] for r in conn.execute("PRAGMA table_info(raw_payloads)")}
@@ -312,11 +319,18 @@ def init_db():
         cols = {r[1] for r in conn.execute("PRAGMA table_info(station_trains)")}
         added = [c for c in ("start_start_time", "end_arrive_time", "running_time", "distance",
                              "train_style", "jiaolu_train_style", "train_flag") if c not in cols]
+        # WHY: ALTER 之后若进程在回填前退出，下次启动因“列已存在”而不再触发回填，新列永远是 NULL。
+        # 把回填意向先写进 settings（与 ALTER 同一事务，DML 开启事务后 DDL 一并提交），
+        # 回填成功后再清除标记，迁移因此可重入。
+        if added:
+            conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('pending_backfill_screen','1')")
         for c in added:
             typ = "INTEGER" if c == "distance" else "TEXT"
             conn.execute(f"ALTER TABLE station_trains ADD COLUMN {c} {typ}")
         tk_cols = {r[1] for r in conn.execute("PRAGMA table_info(tickets)")}
         tk_added = [c for c in ("exchange_train_flag", "dw_flag", "train_flag") if c not in tk_cols]
+        if tk_added:
+            conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('pending_backfill_tickets','1')")
         for c in tk_added:
             conn.execute(f"ALTER TABLE tickets ADD COLUMN {c} TEXT")
         st_cols = {r[1] for r in conn.execute("PRAGMA table_info(stations)")}
@@ -370,10 +384,14 @@ def init_db():
                    FROM station_trains st LEFT JOIN raw_payloads r ON r.id=st.raw_id
                    WHERE st.station_train_date IS NOT NULL AND st.station_train_date<>''"""
             )
-    if added:
+    if added or "pending_backfill_screen" in pending:
         _backfill_screen()
-    if tk_added:
+        with _write_lock, tx() as conn:
+            conn.execute("DELETE FROM settings WHERE key='pending_backfill_screen'")
+    if tk_added or "pending_backfill_tickets" in pending:
         _backfill_tickets()
+        with _write_lock, tx() as conn:
+            conn.execute("DELETE FROM settings WHERE key='pending_backfill_tickets'")
     bump_data_version()
 
 
@@ -545,6 +563,17 @@ CITY_PROPER = {
     "郑州": ("航空港", "南曹"),
     "沈阳": ("皇姑屯", "苏家屯"),
     "哈尔滨": ("呼兰", "王岗"),
+    # 以下城市/州盟的所有站名都不以本地名开头，若不补别名，name 档会落到“整市车站”兜底，
+    # 把数十个郊县站（如呼伦贝尔 37 站）误当市区站；此处按驻地/城区站显式收敛。
+    "呼伦贝尔": ("海拉尔",),
+    "延边": ("延吉", "延吉西"),
+    # 兴安盟（乌兰浩特）不在此表：兴安同时是广西兴安站的站名，别名会把跨省车站混进同名站查询
+    "锡林郭勒": ("锡林浩特",),
+    "景洪": ("西双版纳",),
+    "儋州": ("白马井",),
+    "二连浩特": ("二连",),
+    "华阴": ("华山", "华山北"),
+    "海北州": ("海晏",),
 }
 
 

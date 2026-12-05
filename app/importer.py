@@ -5,6 +5,15 @@ from . import db, parsers
 
 API_TYPES = ("stations", "left_ticket", "price", "train_stops", "station_screen")
 
+# 车站大屏以“站 + 查询日”为快照单位整体替换：
+# WHY: 跨零点车次的 station_train_date 是前一开行日，只按 station_train_date 删除会漏掉这些行，
+# 使其在“该站该日已确认无车”之后仍残留；而按 query_date 删除又必须兼容旧库 query_date 为空的记录。
+_SCREEN_DELETE_SQL = (
+    """DELETE FROM station_trains
+       WHERE station_telecode=?
+         AND (query_date=? OR (COALESCE(query_date,'')='' AND station_train_date=?))"""
+)
+
 
 def ingest(text: str, api_type: str | None = None, ctx: dict | None = None,
            source: str = "import", http_meta: dict | None = None) -> dict:
@@ -58,10 +67,7 @@ def ingest(text: str, api_type: str | None = None, ctx: dict | None = None,
                 )
         if api_type == "station_screen" and not records:
             if st_tc and d_str:
-                conn.execute(
-                    "DELETE FROM station_trains WHERE station_telecode=? AND station_train_date=?",
-                    (st_tc, d_str),
-                )
+                conn.execute(_SCREEN_DELETE_SQL, (st_tc, d_str, d_str))
         count = _save_with_conn(conn, api_type, records, raw_id)
         if extra_prices:
             _save_with_conn(conn, "price", extra_prices, raw_id)
@@ -137,11 +143,13 @@ def _save_with_conn(conn, api_type: str, records: list[dict], raw_id: int) -> in
                  enabled=:enabled,raw_id=:raw_id""",
             rows_data)
     else:  # station_screen
-        # 该站该日期的经由车次以最后一次爬取为准：先清旧记录（含已停运/改车次号的）
-        del_keys = list({(r["station_telecode"], r["station_train_date"]) for r in records})
-        conn.executemany(
-            "DELETE FROM station_trains WHERE station_telecode=? AND station_train_date=?",
-            del_keys)
+        # 该站该日期的经由车次以最后一次爬取为准：按“查询日”整体替换快照，
+        # 否则已从大屏消失的车次（尤其跨零点、station_train_date 为前一日的）会永久残留。
+        days = {
+            (r["station_telecode"], r.get("query_date") or r["station_train_date"] or "")
+            for r in records
+        }
+        conn.executemany(_SCREEN_DELETE_SQL, [(tc, d, d) for tc, d in days if d])
         rows_data = [dict(r, train_flag=r.get("train_flag") or "", raw_id=raw_id) for r in records]
         conn.executemany(
             """INSERT INTO station_trains(station_telecode,station_name,query_date,station_train_code,train_no,

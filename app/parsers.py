@@ -403,13 +403,38 @@ def parse_train_stops(payload: dict, ctx: dict, name2code: dict) -> list[dict]:
     return out
 
 
+# 车站大屏“空结果”必须是权威判定：它会删除该站当日全部车次并把经停车次标记为停运，
+# 因此临时性失败（限流、维护、超时）即使文案里带“暂无/无数据”也绝不能当成权威空结果。
+_SCREEN_NO_DATA_MARKERS = ("无数据", "暂无", "没有车次", "未查询到", "不存在")
+_SCREEN_TRANSIENT_MARKERS = (
+    "繁忙", "稍后", "稍候", "重试", "超时", "网络", "失败", "异常", "验证",
+    "排队", "人数过多", "系统", "维护", "限制", "频繁", "错误", "非法", "参数",
+)
+
+
+def station_screen_empty_is_authoritative(payload: dict) -> bool:
+    """判断非数组响应的车站大屏是否为权威“该站该日无车”。
+
+    WHY: 只有明确的“无数据”提示、且不含任何临时性失败特征时才允许清库；
+    其余情况一律按抓取失败处理（保留旧数据、留档原响应、可重试）。
+    """
+    if not isinstance(payload, dict):
+        return False
+    msg = str(payload.get("errorMsg") or payload.get("messages") or "").strip()
+    if not msg or len(msg) > 60:
+        return False
+    if any(k in msg for k in _SCREEN_TRANSIENT_MARKERS):
+        return False
+    return any(k in msg for k in _SCREEN_NO_DATA_MARKERS)
+
+
 def parse_station_screen(payload: dict, ctx: dict) -> list[dict]:
     data = payload.get("data")
     if not isinstance(data, list):
-        msg = str(payload.get("errorMsg") or payload.get("messages") or "")
-        if any(k in msg for k in ("无数据", "暂无", "不存在")):
+        if station_screen_empty_is_authoritative(payload):
             return []
-        raise ValueError("车站大屏返回应为 data 数组")
+        msg = str(payload.get("errorMsg") or payload.get("messages") or "")
+        raise ValueError(f"车站大屏返回应为 data 数组（非权威空结果）：{msg[:120]}")
     out = []
     for t in data:
         if not isinstance(t, dict) or "station_train_code" not in t:
@@ -420,7 +445,12 @@ def parse_station_screen(payload: dict, ctx: dict) -> list[dict]:
             "query_date": norm_date(ctx.get("date")),
             "station_train_code": t["station_train_code"],
             "train_no": t.get("train_no"),
-            "station_train_date": norm_date(t.get("station_train_date")),
+            # WHY: station_train_date 是唯一键的一部分，留 NULL 会让 UNIQUE 失效（SQLite 认为
+            # NULL 互不相等）并让“最后抓取为准”的 DELETE 匹配不到，导致重复行无限累积；
+            # 缺字段时退到始发日，再退到查询日，保证一定写入可比较的日期。
+            "station_train_date": (norm_date(t.get("station_train_date"))
+                                   or norm_date(t.get("start_train_date"))
+                                   or norm_date(ctx.get("date")) or ""),
             "start_train_date": norm_date(t.get("start_train_date")),
             "station_no": int(t["station_no"]) if str(t.get("station_no", "")).isdigit() else None,
             "arrive_time": t.get("arrive_time"), "start_time": t.get("start_time"),
