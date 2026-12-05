@@ -806,6 +806,23 @@ def _plan_not_running(p: dict) -> bool:
     return any(l.get("service_check") == "not_running" for l in p.get("legs") or [])
 
 
+def _limit_bucket(items: list[dict], budget: int) -> list[dict]:
+    """按额度截断，并为“当日不开行”方案保留不超过 10% 的展示名额。
+
+    WHY: 排序把不开行方案垫底，直接切片会在命中数超过 limit 时把它们全部丢掉，
+    与“不开行车次保留显示但不自动查票”的承诺冲突；但它们也不应挤占正常方案额度，
+    因此单独留一小份配额（总数仍不超过 limit）。
+    """
+    if budget <= 0:
+        return []
+    if len(items) <= budget:
+        return items
+    nr_quota = min(budget, max(1, budget // 10))
+    nr = [p for p in items if _plan_not_running(p)][:nr_quota]
+    ok = [p for p in items if not _plan_not_running(p)]
+    return ok[:max(0, budget - len(nr))] + nr
+
+
 def _legs_cost(legs: list[dict]) -> tuple[float | None, bool]:
     """计算多程累计最低参考价，返回 (总价, 是否全部已知)。"""
     total = 0.0
@@ -4629,9 +4646,10 @@ def search(from_q: str, to_q: str, date: str,
     transfers.sort(key=lambda x: (_plan_not_running(x), x["total_min"]))
     direct_total, transfers_total = len(direct), len(transfers) + extra_multi_unreturned
     if limit > 0:
-        # limit 为直达与换乘的合计上限，直达优先占用额度（此前两者各自截断会翻倍返回）
-        direct = direct[:limit]
-        transfers = transfers[:max(0, limit - len(direct))]
+        # limit 为直达与换乘的合计上限，直达优先占用额度（此前两者各自截断会翻倍返回）；
+        # 不开行方案单独留配额，避免被上限整批丢弃（见 _limit_bucket）。
+        direct = _limit_bucket(direct, limit)
+        transfers = _limit_bucket(transfers, max(0, limit - len(direct)))
 
     # 截断已前移到下面两处遍历之前：它们只扫真正返回的方案，否则 37 万条量级的枚举结果会被整体再扫两遍。
     attach_transfer_facilities(transfers)

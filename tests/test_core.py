@@ -4883,5 +4883,99 @@ class TestDataPipelineAndJobFixes(TempDBTestCase):
         self.assertEqual(yb, {"延吉", "延吉西"})
 
 
+    def test_limit_bucket_keeps_not_running_quota(self):
+        def plan(i, nr=False):
+            return {"legs": [{"train_no": f"T{i}", "service_check": "not_running" if nr else "ok"}],
+                    "total_min": i}
+        items = [plan(i) for i in range(12)] + [plan(100 + i, True) for i in range(5)]
+        kept = transfer._limit_bucket(items, 10)
+        self.assertEqual(len(kept), 10)
+        self.assertEqual(len([p for p in kept if not transfer._plan_not_running(p)]), 9)
+        self.assertEqual(len([p for p in kept if transfer._plan_not_running(p)]), 1)
+        # 没有不开行方案时额度全部给正常方案；budget 为 0 返回空；未超额度原样返回
+        self.assertEqual(len(transfer._limit_bucket(items[:12], 10)), 10)
+        self.assertEqual(transfer._limit_bucket(items, 0), [])
+        self.assertEqual(transfer._limit_bucket(items[:3], 10), items[:3])
+
+
+class TestCrawlScriptsFixes(TempDBTestCase):
+    """批量抓取脚本：断点文件原子写入、入口默认日期一致、权威空站跳过判定。"""
+
+    def test_state_save_is_atomic_and_leaves_no_tmp(self):
+        import crawl_all_timetables as cat
+
+        p = Path(self._tmp.name) / "state.json"
+        cat.save_state(p, {"date": "2026-11-20", "done_stations": ["AAA"]})
+        self.assertEqual(json.loads(p.read_text(encoding="utf-8"))["done_stations"], ["AAA"])
+
+        # 并发写同一断点文件不得产生半截 JSON，也不残留 .tmp
+        threads = [
+            threading.Thread(target=cat.save_state,
+                             args=(p, {"date": "2026-11-20", "done_stations": [str(i)]}))
+            for i in range(6)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+        parsed = json.loads(p.read_text(encoding="utf-8"))
+        self.assertEqual(parsed["date"], "2026-11-20")
+        self.assertEqual(list(p.parent.glob("*.tmp")), [])
+
+    def test_nationwide_entry_uses_same_default_date(self):
+        import crawl_all_timetables as cat
+        import crawl_nationwide
+
+        with mock.patch.object(crawl_nationwide, "crawl_main", return_value=0) as m:
+            crawl_nationwide.main([])
+        args = m.call_args.args[0]
+        # 两个入口共用同一默认日期，否则共用断点文件会互相作废
+        self.assertEqual(args[:2], ["--date", cat.default_tomorrow()])
+
+    def test_skip_db_screens_counts_authoritative_empty_station(self):
+        import crawl_all_timetables as cat
+
+        with db.tx() as conn:
+            conn.executemany(
+                "INSERT INTO stations(telecode,name,pinyin,short,city) VALUES(?,?,?,?,?)",
+                [("AAA", "甲", "jia", "j", "甲"), ("BBB", "乙", "yi", "y", "乙")],
+            )
+            # 权威空站：业务表无行，只在覆盖表留 empty
+            conn.execute(
+                """INSERT INTO station_screen_coverage(station_telecode,service_date,status,fetched_at)
+                   VALUES('AAA','2026-11-20','empty','2026-11-20T00:00:00')"""
+            )
+
+        called = []
+
+        def fake_screen(tc, d):
+            called.append(tc)
+            return {"parsed": 1, "saved": 1}
+
+        with mock.patch.object(cat.crawler, "crawl_station_trains", side_effect=fake_screen), \
+             mock.patch.object(cat.crawler, "crawl_stations", return_value={"parsed": 0, "saved": 0}), \
+             mock.patch.object(cat.crawler, "set_rate"):
+            summary = cat.run_crawl(
+                date="2026-11-20", phase="screens", scope="nationwide",
+                skip_db_screens=True, ignore_maintenance=True, report_sec=999,
+                state_path=Path(self._tmp.name) / "state.json",
+                log_path=Path(self._tmp.name) / "log.txt",
+            )
+        self.assertNotIn("AAA", called)
+        self.assertIn("BBB", called)
+        self.assertEqual(summary["screens_skipped"], 1)
+
+    def test_frontend_job_error_and_pref_revision_persisted(self):
+        html = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
+        # 票价任务失败不得显示为“查询完成”
+        self.assertIn("j.status==='error'", html)
+        # 旧搜索的迟到响应不得清理新任务的轮询/取消按钮
+        self.assertIn("if(myGen!==searchGen)return", html)
+        # 偏好版本号必须随保存落盘，否则用户设置的 30/360 每次刷新会被改回默认值
+        self.assertIn("waitDefaultsRev:2", html)
+        # 旧存储迁移时 fixedExtra=0 不能被当成假值替换成 60
+        self.assertIn("Number.isFinite(+obj.fixedExtra)", html)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -19,7 +19,9 @@
 """
 import argparse
 import json
+import os
 import sys
+import threading
 import time
 from datetime import datetime, time as dtime, timedelta
 from pathlib import Path
@@ -178,9 +180,21 @@ def load_state(state_path: Path, date: str, reset: bool = False, scope_key: str 
 def save_state(state_path: Path, state: dict):
     """原子替换落盘，防止 Ctrl+C 中断写到一半损坏断点文件。"""
     state_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = state_path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(state_path)
+    # WHY: 固定 .tmp 文件名会让并发写互相覆盖（网页任务与 CLI 共用同一断点文件，
+    # 且 CHECKPOINT 每 20 条就落盘一次）；加 pid/线程/纳秒后缀保证每次写入独立，
+    # 再由 replace 原子替换，最差只是后写覆盖先写，不会产生半截 JSON。
+    tmp = state_path.with_name(
+        f"{state_path.name}.{os.getpid()}.{threading.get_ident()}.{time.time_ns()}.tmp"
+    )
+    try:
+        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(state_path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
 
 def wait_out_maintenance(logger: Logger, ignore_maint: bool, cancel_event=None):
@@ -382,11 +396,15 @@ def run_crawl(
             failed_st = set() if (force or retry_errors) else set(state["failed_stations"])
             db_done_st: set[str] = set()
             if skip_db_screens and not force:
+                # WHY: 权威空站（当日无车）在 station_trains 里没有任何行，只在覆盖表留下
+                # status='empty'；只查 station_trains 会让这些站每次换日期都被当成“没抓过”重抓。
                 db_done_st = {
                     r["station_telecode"]
                     for r in db.rows(
-                        "SELECT DISTINCT station_telecode FROM station_trains WHERE query_date=?",
-                        (target_date,),
+                        """SELECT DISTINCT station_telecode FROM station_trains WHERE query_date=?
+                           UNION
+                           SELECT DISTINCT station_telecode FROM station_screen_coverage WHERE service_date=?""",
+                        (target_date, target_date),
                     )
                 }
 
