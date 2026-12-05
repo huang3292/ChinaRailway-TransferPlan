@@ -2388,7 +2388,9 @@ function setSoftCancelBtn(btnId,onCancel){
 }
 async function cancelActivePlanJob(silent=false){
   if(planPoll){clearInterval(planPoll);planPoll=null;}
-  if(planCtrl){try{planCtrl.abort();}catch(e){}planCtrl=null;}
+  // WHY: 不 abort 提交中的 plan_tickets 请求——abort 会丢掉响应里的 job_id，
+  // 服务端任务照旧跑完并占抓取配额。planGen 守卫会在响应到达时按 id 立即取消。
+  planCtrl=null;
   setCancelBtn('s-cancel',null);
   const oldId=activePlanJob;
   activePlanJob=null;
@@ -2745,7 +2747,9 @@ initTreePanelEvents();
 
 async function cancelActiveSearchJob(){
   if(searchPoll){clearInterval(searchPoll);searchPoll=null;}
-  if(searchCtrl){try{searchCtrl.abort();}catch(e){}searchCtrl=null;}
+  // WHY: 同理不 abort 提交中的 /transfers/start 请求；searchGen 守卫会在响应到达时
+  // 按 job_id 取消该任务，否则服务端会继续把整轮搜索跑完。
+  searchCtrl=null;
   const oldId=activeSearchJob;
   activeSearchJob=null;
   if(oldId){try{await post(`/api/jobs/${oldId}/cancel`,{});}catch(e){}}

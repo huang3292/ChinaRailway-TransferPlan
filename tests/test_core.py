@@ -5054,6 +5054,9 @@ class TestFifthRoundFixes(TempDBTestCase):
         # 提交阶段不得再用 abort（否则拿不到 job_id，服务端任务照旧跑完）
         self.assertNotIn("setAbortBtn('s-cancel',ctrl", html)
         self.assertNotIn("setAbortBtn(cancelBtnId,ctrl", html)
+        # 提交中的 start/plan_tickets 请求也不得被 abort，否则同样丢掉 job_id
+        self.assertNotIn("searchCtrl.abort()", html)
+        self.assertNotIn("planCtrl.abort()", html)
 
 
 if __name__ == "__main__":
