@@ -5889,6 +5889,30 @@ class TestRenumberingAndLegacyCompat(TempDBTestCase):
         self.assertFalse([p for p in after["transfers"] if len(p["legs"]) == 2],
                          "映射确认后同一趟车不得作为两程方案出现")
 
+    def test_train_alias_endpoints_crud_and_learn(self):
+        from app import main as main_mod
+
+        self.assertEqual(main_mod.get_config()["train_alias_count"], 0)
+        self.assertEqual(main_mod.list_train_aliases()["aliases"], [])
+
+        out = main_mod.save_train_alias(main_mod.TrainAliasBody(
+            old_train_no="27000D123400", old_code="D1234",
+            new_train_no="99000T123400", new_code="T1234", note="人工确认"))
+        self.assertEqual(out["alias"]["note"], "人工确认")
+        # 落库后必须立刻能驱动查询（数据版本号变更会让别名快照失效）
+        self.assertEqual(db.train_alias_map()["code"].get("D1234"), "T1234")
+        self.assertEqual(transfer._alias_snapshot()["code"].get("D1234"), "T1234")
+        listed = main_mod.list_train_aliases()
+        self.assertEqual(len(listed["aliases"]), 1)
+        self.assertEqual(listed["resolved"]["train_no"].get("99000T123400"), "27000D123400")
+
+        main_mod.set_config(main_mod.ConfigBody(geo_experimental=False))
+        self.assertEqual(main_mod.get_config()["train_alias_count"], 1)
+
+        self.assertEqual(main_mod.learn_train_aliases(dry_run=True)["saved"], 0, "dry-run 不得落库")
+        self.assertEqual(main_mod.delete_train_alias(listed["aliases"][0]["id"])["deleted"], 1)
+        self.assertEqual(main_mod.get_config()["train_alias_count"], 0)
+
     def test_screen_completion_uses_bridged_route_with_time_guard(self):
         self._station("A1", "甲站")
         self._station("B1", "乙站")
