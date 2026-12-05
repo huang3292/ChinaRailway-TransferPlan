@@ -182,6 +182,10 @@ def _create_job(initial: dict) -> tuple[str, threading.Event]:
                 jobs.pop(jid, None)
                 _job_cancels.pop(jid, None)
                 _job_trees.pop(jid, None)
+        # WHY: 全部任务都在 running 时旧淘汰逻辑选不出可删条目，jobs 会无界增长（叠加
+        # 任务卡死更危险）。这里改为明确背压，而不是静默突破上限。
+        if len(jobs) >= MAX_JOBS:
+            raise HTTPException(429, f"并发任务已达上限（{MAX_JOBS}），请等待现有任务结束或先取消")
         jobs[job_id] = initial
         _job_cancels[job_id] = ev
     return job_id, ev
@@ -465,6 +469,8 @@ def _query_cities(q: str, limit: int = 8) -> list[dict]:
 @app.get("/api/stations")
 def stations(q: str = "", limit: int = 30, include_cities: bool = False, only_cities: bool = False):
     q = (q or "").strip()
+    # WHY: SQLite 的 LIMIT 为负数时表示“不设上限”，会让 /api/stations 直接全表返回。
+    limit = max(1, min(int(limit), 200))
     if only_cities:
         return _query_cities(q, min(limit, 15))
     if q:
@@ -579,6 +585,9 @@ class ImportBody(BaseModel):
     api_type: str | None = None
     train_no: str | None = None
     station_train_code: str | None = None
+    # WHY: 空大屏是“该站该日无车”的权威结论，必须能带上站与日期，否则无法清理旧行、
+    # 也无法写覆盖证据（_apply_screen_context 依赖这两个字段）。
+    station: str | None = None
     date: str | None = None
     from_station_no: str | None = None
     to_station_no: str | None = None
@@ -595,13 +604,19 @@ def do_import(body: ImportBody):
 @app.post("/api/import/file")
 async def do_import_file(file: UploadFile, api_type: str | None = None,
                          train_no: str | None = None, station_train_code: str | None = None,
+                         station: str | None = None,
                          date: str | None = None,
                          from_station_no: str | None = None, to_station_no: str | None = None):
     if date:
         _check_date(date)
-    text = (await file.read()).decode("utf-8-sig", errors="replace")
-    ctx = {"train_no": train_no, "station_train_code": station_train_code, "date": date,
-           "from_station_no": from_station_no, "to_station_no": to_station_no}
+    raw = await file.read()
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        # WHY: 12306 留档可能是 GBK/GB18030；用 replace 强解会把站名静默变成 “�”。
+        text = raw.decode("gb18030", errors="replace")
+    ctx = {"train_no": train_no, "station_train_code": station_train_code, "station": station,
+           "date": date, "from_station_no": from_station_no, "to_station_no": to_station_no}
     return _run(importer.ingest, text, api_type or None, ctx, "import")
 
 
@@ -922,6 +937,10 @@ def _price_job(job_id, ev: threading.Event, f_tc, t_tc, date):
                 _job_append(job_id, "errors", f"票价 {t_label}: {e}")
             _job_inc(job_id, "done")
         _job_update(job_id, status="done")
+    except Exception as e:
+        # WHY: 只有 finally 没有 except 时，循环外的任何异常（如并发写库锁超时）会让线程
+        # 直接死掉而不落终态，任务永久停在 running，前端随之无限轮询。
+        _job_update(job_id, status="error", error=str(e))
     finally:
         crawler.set_cancel_event(None)
         db.close_conn()
@@ -1411,6 +1430,7 @@ def timetable(train_no: str, live_train_no: str | None = None):
 
 @app.get("/api/trains")
 def trains(q: str = "", limit: int = 50):
+    limit = max(1, min(int(limit), 500))
     qs = (q or "").strip()
     if not qs:
         rows = db.rows("""SELECT train_no, station_train_code, MAX(train_date) train_date,
@@ -1603,7 +1623,9 @@ def _validate_search_params(date: str, max_legs: int, cross_extra: int,
     if min_wait is not None and max_wait is not None and max_wait < min_wait:
         raise HTTPException(400, "max_wait 不能小于 min_wait")
     if limit is not None and limit < 0:
-        raise HTTPException(400, "limit 不能为负数（0 表示不限）")
+        raise HTTPException(400, "limit 不能为负数（0 表示不设条数上限）")
+    if limit is not None and limit > transfer.MAX_RESULT_LIMIT:
+        raise HTTPException(400, f"limit 过大（上限 {transfer.MAX_RESULT_LIMIT}，全量请配合程数/剪枝收窄）")
     if cross_extra < 0 or cross_extra > 360:
         raise HTTPException(400, "cross_extra 必须在 0-360 之间")
     if cross_radius_km < 0 or cross_radius_km > geo.MAX_CROSS_RADIUS_KM:
@@ -1930,7 +1952,8 @@ def geo_stations(status: str = "suspect", q: str = "", limit: int = 80):
     items = db.rows(
         f"""SELECT telecode, name, city, lat, lon, coord_source, coord_updated_at,
                    coord_status, coord_confidence, coord_issue,
-                   transit_zone_id, nearest_rail_stop_distance_m, rail_access_mode, is_major_hub,
+                   transit_zone_id, nearest_rail_stop_distance_m, rail_access_mode,
+                   is_major_hub, hub_override,
                    transfer_facility_status, transfer_facility_source,
                    transfer_facility_checked_at, transfer_facility_note
             FROM stations {where}
@@ -1938,6 +1961,9 @@ def geo_stations(status: str = "suspect", q: str = "", limit: int = 80):
             LIMIT ?""",
         (*params, lim),
     )
+    # 前端勾选框要显示“有效枢纽”而不是物化列，否则人工关闭后仍显示为已勾选。
+    for r in items:
+        r["is_major_hub"] = geo.effective_hub(r.get("is_major_hub"), r.get("hub_override"), r.get("name"))
     return {"stations": items, "total": total}
 
 
@@ -2276,6 +2302,10 @@ def _hm_slice(s: str | None) -> str:
 
 @app.post("/api/plan_tickets")
 def plan_tickets(body: PlanTicketsReq):
+    # WHY: 每个行程段都会落到 crawler 的限速队列上，数百段会在 SQL 变量上限前先把任务拖成小时级，
+    # 因此显式限制单次提交的段数（前端一页最多 50 个方案 × 5 段，远低于此上限）。
+    if len(body.legs) > 300:
+        raise HTTPException(400, "单次最多提交 300 个行程段，请分页查询")
     legs, seen = [], set()
     for l in body.legs:
         if l.service_check == "not_running":
@@ -2472,7 +2502,10 @@ def _plan_tickets_job(job_id: str, ev: threading.Event, legs: list[dict],
                 if r:
                     res["seats"] = json.loads(r["seats"] or "{}")
                     res["can_web_buy"] = r["can_web_buy"]
-                    ts = r.get("fetched_at") or db.cn_now().isoformat(timespec="seconds")
+                    # WHY: tickets 自身也带 fetched_at（写入时刻判序用），JOIN 列必须改名，
+                    # 否则 sqlite3.Row 的同名列按首个取值会退化成空串。
+                    ts = (r.get("raw_fetched_at") or r.get("fetched_at")
+                          or db.cn_now().isoformat(timespec="seconds"))
                     res["ticket_updated"] = ts.replace("T", " ")[:16]
                     live_code = r["station_train_code"] or ""
                     plan_code = l.get("train") or train_codes.get(l["train_no"], "")
@@ -2571,7 +2604,7 @@ def _plan_tickets_job(job_id: str, ev: threading.Event, legs: list[dict],
         def load_tk(target_pairs):
             tk_map, by_code, by_sched = {}, {}, {}
             for f, t, d in target_pairs:
-                for r in db.rows("""SELECT t.*, r.fetched_at FROM tickets t
+                for r in db.rows("""SELECT t.*, r.fetched_at AS raw_fetched_at FROM tickets t
                                     LEFT JOIN raw_payloads r ON r.id=t.raw_id
                                     WHERE t.from_telecode=? AND t.to_telecode=? AND t.train_date=?""",
                                  (f, t, d)):

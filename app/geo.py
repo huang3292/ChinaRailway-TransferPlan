@@ -31,6 +31,10 @@ DEFAULT_TRANSIT_PROXIMITY_M = 1500
 WALK_PROXIMITY_M = 800
 DEFAULT_HUB_EXTRA_MIN = 5
 FALLBACK_FIXED_EXTRA_MIN = 90
+# 无坐标同城回退的安全边界：两站都有坐标时按实际距离卡 60km；任一站缺坐标时，
+# 用该城市已知坐标的跨度作代理（跨度 >100km 说明 city 字符串不保证同一城区）。
+FALLBACK_MAX_KM = 60.0
+FALLBACK_MAX_CITY_SPREAD_KM = 100.0
 FALLBACK_AUTO_DISABLE_PCT = 98.0
 MAX_RADIUS_NEIGHBORS = 25
 NOMINATIM_COOLDOWN_SEC = 1.5
@@ -131,7 +135,15 @@ STATION_ZONE_OVERRIDES: dict[str, str] = {
     "燕郊": "北京",
 }
 
-# 默认大型客运枢纽（用于缺省 is_major_hub=0 时兜底识别，并允许数据库列覆盖）
+# 默认大型客运枢纽（用于缺省 is_major_hub=0 时兜底识别，可由 hub_override 显式覆盖）
+
+
+def effective_hub(is_major_hub, hub_override, name: str | None) -> bool:
+    """有效枢纽判定：hub_override（人工意图）优先，其次物化值，最后默认站名清单。"""
+    if hub_override is not None:
+        return bool(hub_override)
+    nm = (name or "").strip()
+    return bool(is_major_hub) or (nm in DEFAULT_MAJOR_HUB_NAMES) or (nm.removesuffix("站") in DEFAULT_MAJOR_HUB_NAMES)
 DEFAULT_MAJOR_HUB_NAMES: frozenset[str] = frozenset({
     "北京", "北京西", "北京南", "北京北", "北京朝阳", "北京丰台", "清河",
     "天津", "天津西", "天津南",
@@ -354,7 +366,9 @@ class StationGeoIndex:
             )
             self.access_mode_of[tc] = rmode
             nm_clean = nm.removesuffix("站")
-            self.is_hub[tc] = bool(st.get("is_major_hub")) or (nm in DEFAULT_MAJOR_HUB_NAMES) or (nm_clean in DEFAULT_MAJOR_HUB_NAMES)
+            # is_major_hub 是物化结果，hub_override 才是人工意图（NULL=按站名自动，
+            # 1=强制枢纽，0=强制非枢纽）；缺了 override 就无法关闭默认枢纽名。
+            self.is_hub[tc] = effective_hub(st.get("is_major_hub"), st.get("hub_override"), nm)
 
             lat, lon = st.get("lat"), st.get("lon")
             if lat is not None and lon is not None and in_china_bbox(float(lat), float(lon)):
@@ -365,6 +379,21 @@ class StationGeoIndex:
                     self.coords[tc] = (flat, flon)
                     gb = (math.floor(flat * 2.0), math.floor(flon * 2.0))
                     self.grid.setdefault(gb, []).append(tc)
+
+        # 城市内坐标跨度（用“质心×2”近似对角线）：无坐标同城回退的安全闸门。
+        # 呼伦贝尔这类跨度数百公里的地级市，仅凭 city 字符串相等就把两站当成同城换乘是错的。
+        self.city_spread_km: dict[str, float] = {}
+        by_city_pts: dict[str, list[tuple[float, float]]] = {}
+        for tc, (la, lo) in self.coords.items():
+            ct = self.city_of.get(tc)
+            if ct:
+                by_city_pts.setdefault(norm_city(ct), []).append((la, lo))
+        for ct, pts in by_city_pts.items():
+            if len(pts) < 2:
+                continue
+            clat = sum(p[0] for p in pts) / len(pts)
+            clon = sum(p[1] for p in pts) / len(pts)
+            self.city_spread_km[ct] = 2.0 * max(haversine_km(p[0], p[1], clat, clon) for p in pts)
 
         self.groups_by_id: dict[int, dict] = {}
         self.default_group_ids: tuple[int, ...] = ()
@@ -423,6 +452,22 @@ class StationGeoIndex:
             if cands:
                 cands.sort(key=lambda x: (x[1], x[0]))
                 self.max_neighbors[tc] = cands
+
+    def fallback_allowed(self, city: str, tc_a: str, tc_b: str) -> bool:
+        """无坐标同城回退是否可信：只看 city 名相同会把数百公里外的两站当成同城。
+
+        - 两站都有可用坐标：直接按实际距离卡 FALLBACK_MAX_KM；
+        - 至少一站缺坐标：用该城市已坐标站的跨度作代理，跨度过大则拒绝回退
+          （宁可不生成这条换乘，也不生成“90 分钟跨越 200 公里”的假方案）。
+        """
+        pa, pb = self.coords.get(tc_a), self.coords.get(tc_b)
+        if pa and pb:
+            return haversine_km(pa[0], pa[1], pb[0], pb[1]) <= FALLBACK_MAX_KM
+        spread = self.city_spread_km.get(norm_city(city))
+        if spread is None:
+            # 该城市尚无任何可用坐标，无从判断；保持原有行为（需显式开启回退开关）。
+            return True
+        return spread <= FALLBACK_MAX_CITY_SPREAD_KM
 
     def zone_tokens(self, tc: str) -> set[str]:
         tokens: set[str] = set()
@@ -549,7 +594,8 @@ def eval_cross_pair(tc_from: str, tc_to: str, geo_index: StationGeoIndex, cfg: d
     elif cfg["fallback_ungeocoded"] and (c1 is None or c2 is None):
         ct1 = geo_index.city_of.get(tc_from)
         ct2 = geo_index.city_of.get(tc_to)
-        if ct1 and ct2 and norm_city(ct1) == norm_city(ct2):
+        if ct1 and ct2 and norm_city(ct1) == norm_city(ct2) \
+                and geo_index.fallback_allowed(ct1, tc_from, tc_to):
             source_rule = "fallback"
 
     if source_rule is None:
@@ -856,7 +902,7 @@ def cross_candidates(
 def fallback_impact_stats(geo_index: StationGeoIndex | None = None) -> dict:
     """量化对比 Fallback 开启 vs 关闭时受影响的同城无坐标候选站对数量及主要涉及城市。"""
     if geo_index is None:
-        st_rows = db.rows("SELECT telecode, name, city, lat, lon, coord_status, coord_confidence, transit_zone_id, nearest_rail_stop_distance_m, rail_access_mode, is_major_hub FROM stations")
+        st_rows = db.rows("SELECT telecode, name, city, lat, lon, coord_status, coord_confidence, transit_zone_id, nearest_rail_stop_distance_m, rail_access_mode, is_major_hub, hub_override FROM stations")
         geo_index = StationGeoIndex(st_rows, [], [], load_transit_cities())
     by_city: dict[str, list[str]] = {}
     for tc, ct in geo_index.city_of.items():
@@ -1123,7 +1169,8 @@ def _check_timetable_speeds(
 
 
 def audit_station_coords(outlier_km: float = 150.0, max_speed_kmh: float = 420.0) -> dict:
-    """多维度坐标质检：1) 中国边界校验；2) 同城中位离群 >150km；3) 时刻表相邻停站速度 >420km/h。"""
+    """多维度坐标质检：1) 中国边界校验；2) 同城中位离群（按本城离散度自适应，不低于 150km）；
+    3) 时刻表相邻停站速度 >420km/h。"""
     st_rows = db.rows(
         "SELECT telecode, name, city, lat, lon, coord_source, coord_status FROM stations WHERE lat IS NOT NULL AND lon IS NOT NULL"
     )
@@ -1157,13 +1204,24 @@ def audit_station_coords(outlier_km: float = 150.0, max_speed_kmh: float = 420.0
         lons = sorted(float(x["lon"]) for x in grp)
         med_lat = lats[len(lats) // 2]
         med_lon = lons[len(lons) // 2]
+        dists = {
+            x["telecode"]: haversine_km(float(x["lat"]), float(x["lon"]), med_lat, med_lon)
+            for x in grp
+        }
+        vals = sorted(dists.values())
+        med_d = vals[len(vals) // 2]
+        mad = sorted(abs(v - med_d) for v in vals)[len(vals) // 2]
+        # WHY: 固定 150km 阈值会误伤呼伦贝尔/酒泉这类跨度数百公里的地级市——它们的站
+        # 本来就离中位很远，但都是真实同城。改用该城市自身的离散度（MAD→σ）作尺度：
+        # 阈值 = max(150km, 4σ)，只有相对本城分布明显离群的坐标才会被标疑。
+        limit = max(outlier_km, 4.0 * 1.4826 * mad)
         for x in grp:
             tc = x["telecode"]
             if statuses.get(tc) == "verified" or sources.get(tc) == "manual":
                 continue
-            d = haversine_km(float(x["lat"]), float(x["lon"]), med_lat, med_lon)
-            if d > outlier_km:
-                issues.setdefault(tc, f"city_outlier:{d}km>{outlier_km}km")
+            d = dists[tc]
+            if d > limit:
+                issues.setdefault(tc, f"city_outlier:{d:.0f}km>{limit:.0f}km")
 
     speed_suspects = _check_timetable_speeds(coords, sources, statuses, max_speed_kmh=max_speed_kmh)
     for tc, msg in speed_suspects.items():
@@ -1196,7 +1254,7 @@ def recompute_rail_proximity() -> dict:
         stop_grid.setdefault(gb, []).append((lat, lon, s.get("transit_zone_id") or ""))
 
     st_rows = db.rows(
-        "SELECT telecode, name, city, lat, lon, coord_status, transit_zone_id, is_major_hub FROM stations"
+        "SELECT telecode, name, city, lat, lon, coord_status, transit_zone_id, is_major_hub, hub_override FROM stations"
     )
     updates: list[dict] = []
     matched_walk = matched_short = matched_long = 0
@@ -1206,7 +1264,7 @@ def recompute_rail_proximity() -> dict:
         ct = r.get("city") or ""
         zone = (r.get("transit_zone_id") or "").strip() or default_zone_for_station(nm, ct)
         nm_clean = nm.removesuffix("站")
-        is_hub = bool(r.get("is_major_hub")) or (nm in DEFAULT_MAJOR_HUB_NAMES) or (nm_clean in DEFAULT_MAJOR_HUB_NAMES)
+        is_hub = effective_hub(r.get("is_major_hub"), r.get("hub_override"), nm)
 
         dist_m: int | None = None
         if r["lat"] is not None and r["lon"] is not None and r.get("coord_status") in ("ok", "verified") and stop_grid:

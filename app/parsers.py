@@ -374,7 +374,11 @@ def _find_stop_list(payload: dict) -> list[dict]:
         if lst and isinstance(lst[0], dict) and "station_name" in lst[0] \
                 and ("arrive_time" in lst[0] or "start_time" in lst[0]):
             return lst
-    raise ValueError("未能在返回中找到停站列表（期望 data.data 数组）")
+    # WHY: 原响应里的 messages 才是区分“当日确实无停站”和“解析失败”的唯一线索；
+    # 丢掉它会让真正空结果永远计入 failed 并反复重试。文案保持短小，便于权威空判定。
+    hint = str(payload.get("errorMsg") or payload.get("messages") or "").strip()[:40]
+    raise ValueError(f"未能在返回中找到停站列表：{hint}" if hint else
+                     "未能在返回中找到停站列表（期望 data.data 数组）")
 
 
 def parse_train_stops(payload: dict, ctx: dict, name2code: dict) -> list[dict]:

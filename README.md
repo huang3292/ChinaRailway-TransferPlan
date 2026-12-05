@@ -217,12 +217,21 @@ OSM Overpass / Wikidata ──geo/crawl_geo_coords──▶ stations 经纬度 +
 
 ### 限速（自适应 / 手动）
 
-- 常量：`MIN_INTERVAL=1.0`（默认）、`MIN_FLOOR=0.4`（最快）、`MAX_CEIL=12.0`（最慢）。
-- **自适应**：连续成功 3 次 → 间隔 ×0.8（不低于 floor）；请求异常/非 JSON/返回异常 →
-  间隔 ×2+0.3（不高于 ceiling）。见 `_note_ok`/`_note_throttled`/`_throttle`。
-- **手动**：`set_rate("manual", interval)` 固定间隔，写入 `settings`，重启后 `_load_rate` 恢复。
-- 请求层 `_request` 自带 3 次重试（退避 2/4/6 秒）。
-- 路由：`GET/POST /api/rate`。
+- 常量：`MIN_INTERVAL=1.2`（默认，约 0.8 QPS）、`MIN_FLOOR=1.0`（最快，约 1 QPS）、
+  `MAX_CEIL=30.0`（最慢）、`JITTER_RATIO=0.15`（间隔抖动）、
+  `COOLDOWN_BASE=30` / `COOLDOWN_MAX=600`（风控冷却）。
+- WHY：单 IP 持续 1 QPS 以上很容易被 12306 302 到验证码；旧版最快 0.4s（2.5 QPS）
+  只适合几百个请求的短任务，全国全量长跑必然触发风控。
+- **自适应**：连续成功 3 次 → 间隔 ×0.8（不低于 floor）；请求异常/非 JSON/403/429/503 →
+  间隔 ×2+0.3（不高于 ceiling），并进入**指数冷却**（30s→60s→…→600s，到点前所有线程
+  一律不发请求）。`429/503` 会尊重 `Retry-After`。
+- **手动**：`set_rate("manual", interval)` 固定间隔（1.0–30.0），写入 `settings`，重启后 `_load_rate` 恢复；
+  切回 auto 会同时清空冷却。
+- 请求层 `_request` 自带 3 次重试；重试前的等待由冷却主导，不再固定 2/4/6 秒。
+- 指标：`GET /api/rate` 返回 `requests / errors / qps_1m / throttled_events /
+  last_throttled_at / cooldown_remaining`，界面可据此判断是否真的跑在 1 QPS 以内。
+- 现实耗时参考（1 QPS）：全国约 3000 个车站大屏 + 约 5000 个车次时刻表 ≈ 2.2 小时起步；
+  触发风控后的冷却会进一步拉长，属预期行为。
 
 > 修改限速行为：调 `MIN_FLOOR/MAX_CEIL/MIN_INTERVAL` 或 `_note_ok/_note_throttled` 的系数。
 

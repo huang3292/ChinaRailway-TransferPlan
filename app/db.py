@@ -27,6 +27,10 @@ MAX_TRANSFER_GROUP_MEMBERS = 30
 MIN_TRANSFER_GROUP_EXTRA_MIN = 5
 TRANSFER_FACILITY_STATUSES = ("listed", "not_listed", "unknown")
 
+# WHY: 1 = 无版本号的历史库（只做过 ALTER 补列）；2 = 唯一约束补齐 + fetched_at 单调写入
+# + 迁移回填可重入。版本号写入 PRAGMA user_version，迁移只按“缺什么补什么”执行，可重复运行。
+SCHEMA_VERSION = 2
+
 
 def bump_data_version() -> int:
     """递增进程内数据变更代数，触发内存检索缓存失效重建。"""
@@ -80,6 +84,9 @@ CREATE TABLE IF NOT EXISTS stations(
   nearest_rail_stop_distance_m INTEGER,
   rail_access_mode TEXT DEFAULT 'none',
   is_major_hub INTEGER NOT NULL DEFAULT 0,
+  -- WHY: 默认枢纽名清单只能“兜底识别”，必须允许管理员显式关闭；is_major_hub 是物化结果，
+  -- hub_override 才是人工意图（NULL=按名称自动，1=强制枢纽，0=强制非枢纽）。
+  hub_override INTEGER,
   transfer_facility_status TEXT DEFAULT 'unknown',
   transfer_facility_source TEXT DEFAULT '',
   transfer_facility_checked_at TEXT DEFAULT '',
@@ -132,7 +139,9 @@ CREATE TABLE IF NOT EXISTS station_trains(
   query_date TEXT,
   station_train_code TEXT NOT NULL,
   train_no TEXT,
-  station_train_date TEXT,
+  -- WHY: 唯一键含此列；NULL 在 SQLite 中互不相等，会让 ON CONFLICT 失效并堆出重复行，
+  -- 因此最终版强制非空 + 空串默认（解析器已有三级日期回退，不会无故为空）。
+  station_train_date TEXT NOT NULL DEFAULT '',
   start_train_date TEXT,
   station_no INTEGER,
   arrive_time TEXT,
@@ -163,7 +172,7 @@ CREATE TABLE IF NOT EXISTS train_stops(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   train_no TEXT NOT NULL,
   station_train_code TEXT,
-  train_date TEXT,
+  train_date TEXT NOT NULL DEFAULT '',
   station_no INTEGER NOT NULL,
   station_name TEXT NOT NULL,
   telecode TEXT,
@@ -183,9 +192,9 @@ CREATE TABLE IF NOT EXISTS tickets(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   train_no TEXT NOT NULL,
   station_train_code TEXT,
-  train_date TEXT NOT NULL,
-  from_telecode TEXT,
-  to_telecode TEXT,
+  train_date TEXT NOT NULL DEFAULT '',
+  from_telecode TEXT NOT NULL DEFAULT '',
+  to_telecode TEXT NOT NULL DEFAULT '',
   from_station_no TEXT,
   to_station_no TEXT,
   start_time TEXT,
@@ -197,6 +206,8 @@ CREATE TABLE IF NOT EXISTS tickets(
   exchange_train_flag TEXT,
   dw_flag TEXT,
   train_flag TEXT,
+  -- WHY: 并发抓取时“后到者赢”会写入更旧的快照；必须记录抓取时刻并以此判序。
+  fetched_at TEXT NOT NULL DEFAULT '',
   raw_id INTEGER,
   UNIQUE(train_no, train_date, from_telecode, to_telecode)
 );
@@ -206,12 +217,13 @@ CREATE TABLE IF NOT EXISTS prices(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   train_no TEXT NOT NULL,
   station_train_code TEXT,
-  train_date TEXT,
-  from_station_no TEXT,
-  to_station_no TEXT,
+  train_date TEXT NOT NULL DEFAULT '',
+  from_station_no TEXT NOT NULL DEFAULT '',
+  to_station_no TEXT NOT NULL DEFAULT '',
   seat_type TEXT NOT NULL,
   seat_name TEXT,
   price REAL,
+  fetched_at TEXT NOT NULL DEFAULT '',
   raw_id INTEGER,
   UNIQUE(train_no, train_date, from_station_no, to_station_no, seat_type)
 );
@@ -253,6 +265,83 @@ CREATE TABLE IF NOT EXISTS transfer_pair_overrides(
   UNIQUE(a_telecode, b_telecode)
 );
 """
+
+
+def _table_ddl(name: str) -> str:
+    m = re.search(rf"CREATE TABLE IF NOT EXISTS {name}\(.*?\n\);", SCHEMA, re.S)
+    if not m:
+        raise RuntimeError(f"schema 缺少表定义：{name}")
+    return m.group(0)
+
+
+def _index_stmts() -> list[str]:
+    return [s.strip().rstrip(";") for s in re.findall(r"CREATE INDEX[^;]+;", SCHEMA)]
+
+
+def _ensure_indexes(conn) -> None:
+    """建表语句里的索引在重建表后必须重新创建（DROP TABLE 会带走索引）。"""
+    for stmt in _index_stmts():
+        conn.execute(stmt)
+
+
+def _unique_key_sets(conn, table: str) -> list[tuple[str, ...]]:
+    out: list[tuple[str, ...]] = []
+    for row in conn.execute(f"PRAGMA index_list('{table}')"):
+        if not row[2]:  # unique 标志
+            continue
+        cols = tuple(r[2] for r in conn.execute(f"PRAGMA index_info('{row[1]}')"))
+        if cols and all(c is not None for c in cols):
+            out.append(cols)
+    return out
+
+
+def _has_unique_key(conn, table: str, cols: tuple[str, ...]) -> bool:
+    want = set(cols)
+    return any(set(got) == want for got in _unique_key_sets(conn, table))
+
+
+# WHY: CREATE TABLE IF NOT EXISTS 不会给已存在的旧表补 UNIQUE；缺约束时 ON CONFLICT 会直接报
+# “does not match any PRIMARY KEY or UNIQUE constraint”，整个入库事务失败。SQLite 无法 ALTER
+# 补约束，只能按最终版 DDL 重建表并借机去重、把唯一键列上的 NULL 归一为空串。
+_UNIQUE_KEYS: dict[str, tuple[tuple[str, str], ...]] = {
+    "station_trains": (("station_telecode", "TEXT"), ("station_train_code", "TEXT"),
+                       ("station_train_date", "TEXT")),
+    "train_stops": (("train_no", "TEXT"), ("train_date", "TEXT"), ("station_no", "INTEGER")),
+    "tickets": (("train_no", "TEXT"), ("train_date", "TEXT"),
+                ("from_telecode", "TEXT"), ("to_telecode", "TEXT")),
+    "prices": (("train_no", "TEXT"), ("train_date", "TEXT"), ("from_station_no", "TEXT"),
+               ("to_station_no", "TEXT"), ("seat_type", "TEXT")),
+    "transfer_pair_overrides": (("a_telecode", "TEXT"), ("b_telecode", "TEXT")),
+}
+
+
+def _rebuild_table(conn, table: str, key_affinity: dict[str, str]) -> int:
+    """按最终版 DDL 重建单表：保留每套唯一键的最后一版（rowid 最大），键列 NULL 归一。"""
+    tmp = f"__mig_{table}"
+    ddl = _table_ddl(table).replace(
+        f"CREATE TABLE IF NOT EXISTS {table}", f"CREATE TABLE {tmp}", 1
+    )
+    conn.execute(f"DROP TABLE IF EXISTS {tmp}")
+    conn.execute(ddl)
+    old_cols = [r[1] for r in conn.execute(f"PRAGMA table_info('{table}')")]
+    new_cols = [r[1] for r in conn.execute(f"PRAGMA table_info('{tmp}')")]
+    if not old_cols:
+        return 0
+    shared = [c for c in new_cols if c in old_cols]
+    exprs = []
+    for c in shared:
+        if c in key_affinity:
+            exprs.append(f"COALESCE({c}, '')" if key_affinity[c] == "TEXT" else f"COALESCE({c}, 0)")
+        else:
+            exprs.append(c)
+    # ORDER BY rowid 升序 + INSERT OR REPLACE：同一唯一键的后到行覆盖先到行，最终保留最新一版。
+    conn.execute(
+        f"INSERT OR REPLACE INTO {tmp} ({', '.join(shared)}) "
+        f"SELECT {', '.join(exprs)} FROM {table} ORDER BY rowid"
+    )
+    conn.execute(f"DROP TABLE {table}")
+    conn.execute(f"ALTER TABLE {tmp} RENAME TO {table}")
+    return len(shared)
 
 
 def get_conn() -> sqlite3.Connection:
@@ -304,6 +393,7 @@ def init_db():
     pending: set[str] = set()
     with _write_lock, tx() as conn:
         conn.executescript(SCHEMA)
+        prev_ver = int(conn.execute("PRAGMA user_version").fetchone()[0] or 0)
         # 上一次迁移若在回填前中断，标记会留在 settings 里，本次必须补做回填
         pending = {
             r[0] for r in conn.execute(
@@ -333,6 +423,11 @@ def init_db():
             conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('pending_backfill_tickets','1')")
         for c in tk_added:
             conn.execute(f"ALTER TABLE tickets ADD COLUMN {c} TEXT")
+        # 抓取时刻：并发写入时用于“新不盖旧”，历史行随后从 raw_payloads 回填。
+        for table in ("tickets", "prices"):
+            cols_now = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+            if "fetched_at" not in cols_now:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN fetched_at TEXT NOT NULL DEFAULT ''")
         st_cols = {r[1] for r in conn.execute("PRAGMA table_info(stations)")}
         st_migrations = (
             ("lat", "REAL"),
@@ -347,6 +442,7 @@ def init_db():
             ("nearest_rail_stop_distance_m", "INTEGER"),
             ("rail_access_mode", "TEXT DEFAULT 'none'"),
             ("is_major_hub", "INTEGER NOT NULL DEFAULT 0"),
+            ("hub_override", "INTEGER"),
             # WHY: 官方设施清单只表示“是否列出中转换乘”，未列出不等于物理上不可换乘；
             # 因此保留 unknown/manual 来源，该字段只作提示，绝不参与搜索剪枝或自动放行。
             ("transfer_facility_status", "TEXT DEFAULT 'unknown'"),
@@ -374,8 +470,26 @@ def init_db():
             conn.execute("ALTER TABLE transfer_pair_overrides ADD COLUMN updated_at TEXT DEFAULT ''")
         # 覆盖索引：让 tickets LEFT JOIN raw_payloads 取 fetched_at 时无需读取 raw_payloads 巨型 payload 叶子页
         conn.execute("CREATE INDEX IF NOT EXISTS idx_rp_id_fetched ON raw_payloads(id, fetched_at)")
-        # 首次引入覆盖表时，从已有非空大屏回填；历史空结果无法仅凭业务表复原，后续抓取会补齐。
-        if not conn.execute("SELECT 1 FROM station_screen_coverage LIMIT 1").fetchone():
+
+        # ---- 唯一约束补齐（最终版 schema 的关键一步）----
+        # 旧库建表时没有 UNIQUE，或唯一键列曾是 NULL 列，都会让 ON CONFLICT 失效。
+        for table, keys in _UNIQUE_KEYS.items():
+            if not _has_unique_key(conn, table, tuple(c for c, _ in keys)):
+                _rebuild_table(conn, table, dict(keys))
+        # 重建表会连带删除其索引，必须重新创建。
+        _ensure_indexes(conn)
+
+        if prev_ver < SCHEMA_VERSION:
+            # 旧库“有坐标但 coord_status=missing”的行会被地理索引整体忽略，属于迁移遗留的
+            # 口径不一致；统一提升为 ok（verified/manual 不受影响）。
+            conn.execute(
+                """UPDATE stations SET coord_status='ok'
+                   WHERE lat IS NOT NULL AND lon IS NOT NULL
+                     AND COALESCE(coord_status,'') IN ('', 'missing')
+                     AND COALESCE(coord_source,'') <> 'manual'"""
+            )
+            # 覆盖表回填改为幂等 INSERT OR IGNORE（不再以“表是否为空”作为一次性开关），
+            # 中途失败后再次启动仍可补齐缺失的 (站, 服务日)。
             conn.execute(
                 """INSERT OR IGNORE INTO station_screen_coverage
                      (station_telecode,service_date,status,fetched_at,raw_id)
@@ -384,6 +498,18 @@ def init_db():
                    FROM station_trains st LEFT JOIN raw_payloads r ON r.id=st.raw_id
                    WHERE st.station_train_date IS NOT NULL AND st.station_train_date<>''"""
             )
+            # 历史余票/票价没有抓取时刻，按 raw_id 从留档回填，供“新不盖旧”判序使用。
+            conn.execute(
+                """UPDATE tickets SET fetched_at=COALESCE(
+                       (SELECT r.fetched_at FROM raw_payloads r WHERE r.id=tickets.raw_id), '')
+                   WHERE fetched_at='' AND raw_id IS NOT NULL"""
+            )
+            conn.execute(
+                """UPDATE prices SET fetched_at=COALESCE(
+                       (SELECT r.fetched_at FROM raw_payloads r WHERE r.id=prices.raw_id), '')
+                   WHERE fetched_at='' AND raw_id IS NOT NULL"""
+            )
+        conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
     if added or "pending_backfill_screen" in pending:
         _backfill_screen()
         with _write_lock, tx() as conn:
@@ -396,15 +522,35 @@ def init_db():
 
 
 def _backfill_screen():
-    """旧库升级：用原始留档重新解析车站大屏，补齐新增字段。"""
-    from . import importer, parsers
+    """旧库升级：用原始留档重新解析车站大屏，补齐新增字段并复原“权威空结果”。
 
-    for r in rows("SELECT id,params,payload FROM raw_payloads WHERE api_type='station_screen'"):
-        try:
-            recs = parsers.parse_station_screen(json.loads(r["payload"]), json.loads(r["params"] or "{}"))
-            importer._save("station_screen", recs, r["id"])
-        except (ValueError, KeyError):
-            continue
+    WHY: 旧实现逐条重放非空载荷，但空载荷走 _save 会直接 return，于是“先非空、后确认空”的
+    历史会把已清空的车次重新插回，且不写 coverage=empty。现在按 id 升序完整重放（含空结果），
+    让最后一次快照决定该站该日的最终状态。
+    """
+    from . import importer
+
+    ids = [r["id"] for r in rows("SELECT id FROM raw_payloads WHERE api_type='station_screen' ORDER BY id")]
+    failed = 0
+    for start in range(0, len(ids), 200):
+        chunk = ids[start:start + 200]
+        ph = ",".join("?" * len(chunk))
+        # 分批读取，避免全国历史载荷一次性进内存（单条 payload 可达数 MB）。
+        batch = rows(
+            f"SELECT id,params,payload,fetched_at FROM raw_payloads WHERE id IN ({ph}) ORDER BY id",
+            tuple(chunk),
+        )
+        for r in batch:
+            try:
+                importer.replay_screen(r["payload"], r["params"], r["id"], r["fetched_at"] or "")
+            except Exception:
+                # 单条历史载荷损坏不应让整次迁移失败，失败数留痕供排障。
+                failed += 1
+    if failed:
+        with _write_lock, tx() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO settings(key,value) VALUES('backfill_screen_failed',?)",
+                (str(failed),))
 
 
 def _backfill_tickets():
@@ -412,20 +558,27 @@ def _backfill_tickets():
     from . import parsers
 
     updates = []
-    for r in rows("SELECT params,payload FROM raw_payloads WHERE api_type='left_ticket' ORDER BY id ASC"):
-        try:
-            recs = parsers.parse_left_ticket(json.loads(r["payload"]), json.loads(r["params"] or "{}"))
-        except (ValueError, KeyError, TypeError):
-            continue
-        for rec in recs:
-            if not (rec.get("dw_flag") or rec.get("exchange_train_flag") or rec.get("train_flag")):
+    ids = [r["id"] for r in rows("SELECT id FROM raw_payloads WHERE api_type='left_ticket' ORDER BY id ASC")]
+    for start in range(0, len(ids), 200):
+        chunk = ids[start:start + 200]
+        ph = ",".join("?" * len(chunk))
+        for r in rows(
+            f"SELECT params,payload FROM raw_payloads WHERE id IN ({ph}) ORDER BY id",
+            tuple(chunk),
+        ):
+            try:
+                recs = parsers.parse_left_ticket(json.loads(r["payload"]), json.loads(r["params"] or "{}"))
+            except Exception:
                 continue
-            updates.append((
-                rec.get("exchange_train_flag") or "",
-                rec.get("dw_flag") or "",
-                rec.get("train_flag") or "",
-                rec["train_no"], rec["train_date"], rec["from_telecode"], rec["to_telecode"],
-            ))
+            for rec in recs:
+                if not (rec.get("dw_flag") or rec.get("exchange_train_flag") or rec.get("train_flag")):
+                    continue
+                updates.append((
+                    rec.get("exchange_train_flag") or "",
+                    rec.get("dw_flag") or "",
+                    rec.get("train_flag") or "",
+                    rec["train_no"], rec["train_date"], rec["from_telecode"], rec["to_telecode"],
+                ))
     if updates:
         with _write_lock, tx() as conn:
             conn.executemany(
@@ -823,7 +976,7 @@ def update_station_coords(
     now_str = cn_now().isoformat(timespec="seconds")
     with _write_lock, tx(bump=True) as conn:
         existing = conn.execute(
-            "SELECT transit_zone_id, nearest_rail_stop_distance_m, rail_access_mode, is_major_hub FROM stations WHERE telecode=?",
+            "SELECT transit_zone_id, nearest_rail_stop_distance_m, rail_access_mode, hub_override FROM stations WHERE telecode=?",
             (tc,),
         ).fetchone()
         if not existing:
@@ -840,12 +993,14 @@ def update_station_coords(
             mode_val = rail_access_mode_for(dist_val)
         else:
             mode_val = existing[2] or "none"
+        # WHY: is_major_hub 是质检/重算的物化结果，人工意图必须写 hub_override（NULL=按站名自动），
+        # 否则默认枢纽名清单用 or 串起来后无法被显式关闭。
         hub_val = existing[3] if is_major_hub is None else (1 if is_major_hub else 0)
         conn.execute(
             """UPDATE stations
                SET lat=?, lon=?, coord_source=?, coord_updated_at=?, coord_status=?,
                    coord_grid=?, coord_confidence=?, coord_issue=?,
-                   transit_zone_id=?, nearest_rail_stop_distance_m=?, rail_access_mode=?, is_major_hub=?
+                   transit_zone_id=?, nearest_rail_stop_distance_m=?, rail_access_mode=?, hub_override=?
                WHERE telecode=?""",
             (flat, flon, source, now_str, status, grid, conf, (issue or "").strip(),
              zone_val, dist_val, mode_val, hub_val, tc),

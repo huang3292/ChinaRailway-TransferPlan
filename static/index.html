@@ -1007,7 +1007,7 @@ button.drawer-btn .cnt{display:inline-block;background:var(--blue);color:#fff;bo
           <option value="auto">智能（自动）</option>
           <option value="manual">手动</option>
         </select></div>
-      <div style="flex:0 0 120px"><label>手动间隔(秒)</label><input id="c-rate-interval" type="number" step="0.1" min="0.4" max="12" value="1.5"></div>
+      <div style="flex:0 0 120px"><label>手动间隔(秒)</label><input id="c-rate-interval" type="number" step="0.1" min="1" max="30" value="1.5"></div>
       <div style="flex:0"><button class="btn sec" id="c-rate-save">应用</button></div>
       <div style="flex:0"><button class="btn sec" id="c-rate-reset">重置会话</button></div>
       <div style="flex:2;padding-bottom:6px"><span class="hint" id="c-rate-status" style="margin:0">加载中…</span></div>
@@ -1579,6 +1579,13 @@ function legPriceInfo(l){
 const openTT=new Set();
 const openPrice=new Set();
 const ttCache=new Map();
+// WHY: 每个条目是一整份 stops 数组，长会话反复展开会累积数 MB；超出上限按插入顺序淘汰最旧条目。
+const TT_CACHE_MAX=200;
+function ttCacheSet(k,v){
+  if(!k)return;
+  ttCache.set(k,v);
+  while(ttCache.size>TT_CACHE_MAX){ttCache.delete(ttCache.keys().next().value);}
+}
 
 function rowHasAtomicSeat(l,id){
   const def=ATOMIC_MAP[id];
@@ -2365,7 +2372,8 @@ $('s-swap').addEventListener('click',()=>{
 // ---------- 换乘搜索 ----------
 let R=null,page=1,planPoll=null,activePlanJob=null,activeSearchJob=null,searchPoll=null,activeRouteJob=null,activeTicketJob=null,ticketPoll=null,planGen=0,searchGen=0,planCtrl=null,searchCtrl=null;
 function cnNowStr(){return new Date(Date.now()+8*3600e3).toISOString().slice(0,16).replace('T',' ');}
-function departed(p){if(typeof p.departed==='boolean')return p.departed;const n=cnNowStr();return p.legs.some(l=>l.depart<=n);}
+// 服务端 departed 只是搜索结束那一刻的快照；页面停留久了必须本地重算，否则“已发车”永远不更新。
+function departed(p){if(p.departed===true)return true;const n=cnNowStr();return p.legs.some(l=>l.depart<=n);}
 function setCancelBtn(btnId,jobId,onCancel){
   const b=$(btnId);if(!b)return;
   if(!jobId){b.style.display='none';b.onclick=null;return;}
@@ -2847,10 +2855,13 @@ let searchPrefs={...SEARCH_DEFAULTS};
 let localFilterDiffNote='',lastSearchDelta=null;
 let openDrawers=new Set();
 
+// WHY: memRulesVer 必须先声明再被函数引用；否则 localStorage 被禁用时 catch 分支落在
+// 暂时性死区，抛 ReferenceError 会让整段脚本中断（页面完全不可用）。
+let memRulesVer=1;
 function getRulesVersion(){
   try{return parseInt(localStorage.getItem(RULES_VER_KEY)||'1',10)||1;}catch(_e){return memRulesVer||1;}
 }
-let memRulesVer=getRulesVersion();
+memRulesVer=getRulesVersion();
 function bumpRulesVersion(){
   memRulesVer=Math.max(memRulesVer||1,getRulesVersion())+1;
   try{localStorage.setItem(RULES_VER_KEY,String(memRulesVer));}catch(_e){}
@@ -2945,8 +2956,10 @@ function loadAndMigrateSearchPrefs(){
     try{legacyKeys.forEach(k=>localStorage.removeItem(k));}catch(_e){}
   }
 }
+const PRUNE_LEVELS=['unbounded','relaxed','balanced','strict','custom'];
+const SORT_MODES=['duration','depart','price'];
 function applyPrefsToDOM(){
-  if($('s-sort'))$('s-sort').value=searchPrefs.sort||'duration';
+  if($('s-sort')){const sv=searchPrefs.sort;$('s-sort').value=SORT_MODES.includes(sv)?sv:'duration';}
   if($('s-type'))$('s-type').value=searchPrefs.schemeType||'';
   if($('s-legs'))$('s-legs').value=String(searchPrefs.maxLegs||2);
   if($('s-tree-mode'))$('s-tree-mode').value=['off','step','live'].includes(searchPrefs.treePruneMode)?searchPrefs.treePruneMode:'off';
@@ -2962,7 +2975,9 @@ function applyPrefsToDOM(){
   if($('s-transit-disc'))$('s-transit-disc').value=String(searchPrefs.transitDiscountMin??15);
   if($('s-transit-prox'))$('s-transit-prox').value=String(searchPrefs.transitProximityM??1500);
   if($('s-fallback'))$('s-fallback').checked=!!searchPrefs.fallbackUngeocoded;
-  if($('s-prune'))$('s-prune').value=searchPrefs.pruneLevel||'balanced';
+  // WHY: 旧偏好里可能存着已废弃的剪枝级别（如 loose），直接塞进 <select> 会变成空串，
+  // 前端校验放行、后端必然 400。这里做白名单回落。
+  if($('s-prune')){const pv=searchPrefs.pruneLevel;$('s-prune').value=PRUNE_LEVELS.includes(pv)?pv:'balanced';}
   if($('s-fk'))$('s-fk').value=String(searchPrefs.fk??8);
   if($('s-maxh'))$('s-maxh').value=String(searchPrefs.maxh??48);
   if($('s-detour'))$('s-detour').value=String(searchPrefs.detour??0);
@@ -3094,8 +3109,9 @@ function deriveSearchConfig(raw){
 
   const fcm=raw.from_city_mode,tcm=raw.to_city_mode;
   const cm=(fcm===tcm)?fcm:null;
-  const minW=(!isDirect&&raw.minWaitRaw!=null&&Number.isFinite(raw.minWaitRaw))?Math.round(raw.minWaitRaw):30;
-  const maxW=(!isDirect&&raw.maxWaitRaw!=null&&Number.isFinite(raw.maxWaitRaw))?Math.round(raw.maxWaitRaw):360;
+  // 兜底必须与后端默认值一致（5/600），旧的 30/360 与 HTML/后端三处口径都不一致。
+  const minW=(!isDirect&&raw.minWaitRaw!=null&&Number.isFinite(raw.minWaitRaw))?Math.round(raw.minWaitRaw):5;
+  const maxW=(!isDirect&&raw.maxWaitRaw!=null&&Number.isFinite(raw.maxWaitRaw))?Math.round(raw.maxWaitRaw):600;
   const fixedEx=isFixed&&raw.fixedExtraRaw!=null&&Number.isFinite(raw.fixedExtraRaw)?Math.round(raw.fixedExtraRaw):60;
   const discMin=transitSubActive&&raw.transitDiscRaw!=null&&Number.isFinite(raw.transitDiscRaw)?Math.round(raw.transitDiscRaw):15;
   const proxM=transitSubActive&&raw.transitProxRaw!=null&&Number.isFinite(raw.transitProxRaw)?Math.round(raw.transitProxRaw):1500;
@@ -3801,9 +3817,10 @@ syncSearchDrawerUI();
 let autoTimer=null;
 function refreshAutoQuery(){
   clearTimeout(autoTimer);
-  planGen++;
-  cancelActivePlanJob(true);
-  setProg('s-prog',null);
+  // WHY: 换乘搜索进行中时不能碰 s-cancel/s-prog——旧实现会隐藏正在跑的分搜索取消按钮、
+  // 抹掉搜索进度，用户再也无法取消；搜索结果返回后会统一触发一次查价，这里直接跳过。
+  if(searchPoll||activeSearchJob)return;
+  if(activePlanJob){planGen++;cancelActivePlanJob(true);setProg('s-prog',null);}
   if(!$('s-live').checked||!R)return;
   autoTimer=setTimeout(autoQuery,900);
 }
@@ -4217,10 +4234,12 @@ function render(){
   const size=+$('s-size').value||50;
   const pages=Math.max(1,Math.ceil(list.length/size));
   page=Math.min(Math.max(1,page),pages);
-  const sortName={duration:'总耗时',depart:'发车时间',price:'价格（最低席位优先，无票按候补计入）'}[$('s-sort').value];
+  const sortName={duration:'总耗时',depart:'发车时间',price:'价格（最低席位优先，无票按候补计入）'}[$('s-sort').value]||'总耗时';
   const nd=list.filter(p=>p._type==='direct').length;
   const nt=list.length-nd;
-  const diag=pruneDiagHtml(list.length,nt);
+  // 服务端原始命中：用于区分“真的没有方案”和“方案被本地筛选全部隐藏”。
+  const rawDirect=(R.direct||[]).length, rawTrans=(R.transfers||[]).length, rawTotal=rawDirect+rawTrans;
+  const diag=pruneDiagHtml(list.length>0?list.length:rawTotal,nt);
   const warns=[];
   if(R.radius_truncated)warns.push('<span class="toolbar-warn">部分中转站物理半径内邻站超过 25 个，已按距离保留最近 25 个；如需更远站请改用换乘组或站对覆盖</span>');
   if(R.zero_override_active)warns.push('<span class="toolbar-warn">已启用 0 分钟站对覆盖，多程搜索已自动下探最小跨站下界</span>');
@@ -4252,7 +4271,11 @@ function render(){
   }
 
   if(!list.length){
-    $('s-result').innerHTML=`<div class="card"><div class="res-toolbar"><span>${countSummaryHtml} · 无匹配方案。若选了“席位”筛选，需先查询余票；或在“爬取数据”页抓取两端大屏/时刻表。</span><div style="display:flex;gap:10px;flex-wrap:wrap">${filterControls}</div></div>${warnBar}${diag}</div>`;
+    // WHY: 旧文案把“筛选把结果全滤掉”误报成“服务端没有方案”，并建议去做无意义的重搜。
+    const head=rawTotal>0
+      ? `<b>服务端返回 <span class="num">${rawTotal}</span> 个方案（直达 <span class="num">${rawDirect}</span> / 换乘 <span class="num">${rawTrans}</span>），当前筛选命中 <span class="num">0</span></b> · 结果被本地筛选全部隐藏。请清空“车次包含 / 席位 / 时段 / 车型前缀”等条件，或检查是否勾选了“过滤含回退边方案”。`
+      : `${countSummaryHtml} · 无匹配方案。若选了“席位”筛选，需先查询余票；或在“爬取数据”页抓取两端大屏/时刻表。`;
+    $('s-result').innerHTML=`<div class="card"><div class="res-toolbar"><span>${head}</span><div style="display:flex;gap:10px;flex-wrap:wrap">${filterControls}</div></div>${warnBar}${diag}</div>`;
     return;
   }
   const pagePlans=list.slice((page-1)*size,page*size);
@@ -4516,12 +4539,13 @@ function pollPlanJob(id,myGen){
   if(planPoll)clearInterval(planPoll);
   activePlanJob=id;
   let lastSig='';
-  setCancelBtn('s-cancel',id,()=>{clearInterval(planPoll);planPoll=null;activePlanJob=null;setProg('s-prog',null);msg('s-msg','【票价/余票】正在中断任务（已查部分保留）…',false);});
-  planPoll=setInterval(async()=>{
-    if(myGen!=null&&myGen!==planGen){clearInterval(planPoll);planPoll=null;return;}
+  // 与 pollJob 同理：旧 tick 只能关闭自己的句柄，不能清掉新任务的 planPoll。
+  const iv=setInterval(async()=>{
+    const stale=()=> (myGen!=null&&myGen!==planGen)||planPoll!==iv;
+    if(stale()){clearInterval(iv);return;}
     try{
       const j=await api('/api/jobs/'+id);
-      if(myGen!=null&&myGen!==planGen){clearInterval(planPoll);planPoll=null;return;}
+      if(stale()){clearInterval(iv);return;}
       const keys=j.result?Object.keys(j.result).length:0;
       const sig=`${j.done}|${keys}|${j.status}`;
       if(keys&&sig!==lastSig){lastSig=sig;applyTickets(j.result);render();}
@@ -4531,13 +4555,16 @@ function pollPlanJob(id,myGen){
         msg('s-msg',`【票价/余票】${j.done}/${j.total} (${pct}%)${etaTxt(j)}${j.current?` — ${j.current}`:''}${(j.errors||[]).length?`，失败 ${j.errors.length}`:''}`);
         return;
       }
-      clearInterval(planPoll);planPoll=null;activePlanJob=null;setCancelBtn('s-cancel',null);setProg('s-prog',null);
+      clearInterval(iv);if(planPoll===iv){planPoll=null;activePlanJob=null;}
+      setCancelBtn('s-cancel',null);setProg('s-prog',null);
       if(j.status==='cancelled'){msg('s-msg',`【票价/余票】任务已中断（已保留 ${j.done}/${j.total} 步已查结果）${actualDurTxt(j.elapsed_sec)}`,false);return;}
       const errs=j.errors||[];
       if(j.status==='error'){msg('s-msg',`【票价/余票】查询失败（已保留 ${j.done}/${j.total} 步已查结果）：${j.error||'未知错误'}`,false);return;}
       msg('s-msg',`【票价/余票】查询完成 ${j.done}/${j.total}${actualDurTxt(j.elapsed_sec)}`+(errs.length?`，失败 ${errs.length} 项：\n${errs.join('\n')}`:''));
-    }catch(e){clearInterval(planPoll);planPoll=null;activePlanJob=null;setCancelBtn('s-cancel',null);setProg('s-prog',null);}
+    }catch(e){clearInterval(iv);if(planPoll===iv){planPoll=null;activePlanJob=null;}setCancelBtn('s-cancel',null);setProg('s-prog',null);}
   },800);
+  planPoll=iv;
+  setCancelBtn('s-cancel',id,()=>{clearInterval(iv);if(planPoll===iv){planPoll=null;activePlanJob=null;}setProg('s-prog',null);msg('s-msg','【票价/余票】正在中断任务（已查部分保留）…',false);});
 }
 function applyTickets(result){
   if(!R)return;
@@ -4546,7 +4573,8 @@ function applyTickets(result){
     for(const l of p.legs){
       const r=result[legKey(l)];
       if(!r)continue;
-      if(r.seats){
+      // WHY: 后端可能返回 {}（该车次未取到任何席别）；空对象不能当作“已实测余票”。
+      if(r.seats&&Object.keys(r.seats).length){
         l.seats=r.seats;l.can_web_buy=r.can_web_buy;
         l.ticket_updated=r.ticket_updated||nowStr;
         delete l.ticket_error;
@@ -4561,7 +4589,7 @@ function applyTickets(result){
       if(r.live_train_no)l.live_train_no=r.live_train_no;
       if(r.error&&!r.seats)l.ticket_error=r.error;
     }
-    if(p.legs.length&&p.legs.every(l=>!!l.seats)){
+    if(p.legs.length&&p.legs.every(l=>l.seats&&Object.keys(l.seats).length)){
       p.date_assumed=false;
       p.source_date=p.legs[0].depart.slice(0,10);
       const ups=p.legs.map(l=>l.ticket_updated).filter(Boolean).sort();
@@ -4596,8 +4624,8 @@ async function toggleTT(k,i){
   try{
     const qs='train_no='+encodeURIComponent(l.train_no)+(l.live_train_no?'&live_train_no='+encodeURIComponent(l.live_train_no):'');
     const r=await api('/api/timetable?'+qs);
-    ttCache.set(l.train_no,r);
-    if(r.train_no)ttCache.set(r.train_no,r);
+    ttCacheSet(l.train_no,r);
+    ttCacheSet(r.train_no,r);
     if(openTT.has(rowKey)){
       const ttd=$('tt-'+rowKey);
       if(ttd)ttd.innerHTML=renderTT(r,l,k,i);
@@ -4678,8 +4706,8 @@ async function crawlTTPlan(k,i){
     });
     const qs='train_no='+encodeURIComponent(l.train_no)+(l.live_train_no?'&live_train_no='+encodeURIComponent(l.live_train_no):'');
     const r=await api('/api/timetable?'+qs);
-    ttCache.set(l.train_no,r);
-    if(r.train_no)ttCache.set(r.train_no,r);
+    ttCacheSet(l.train_no,r);
+    ttCacheSet(r.train_no,r);
     td.innerHTML=renderTT(r,l,k,i);
   }catch(e){td.innerHTML=`<div class="tt-box"><div class="hint" style="color:#dc2626;margin:0">${esc(e.message)}</div></div>`;}
 }
@@ -5104,8 +5132,8 @@ async function toggleTicketTT(idx){
     try{
       const qs='train_no='+encodeURIComponent(t.train_no)+(t.live_train_no?'&live_train_no='+encodeURIComponent(t.live_train_no):'');
       const r=await api('/api/timetable?'+qs);
-      ttCache.set(t.train_no,r);
-      if(r.train_no)ttCache.set(r.train_no,r);
+      ttCacheSet(t.train_no,r);
+      ttCacheSet(r.train_no,r);
       if(openTT.has(rk))td.innerHTML=renderTT(r,t,null,null);
     }catch(_e){
       if(openTT.has(rk))td.innerHTML=`<div class="tt-box"><div class="hint" style="margin:0">车次未入库时刻表。<button type="button" class="mini" onclick="crawlTT(${escJsArg(t.train_no)},${escJsArg(t.train)},${escJsArg(t.live_train_no||'')})">抓取时刻表</button></div></div>`;
@@ -5116,10 +5144,13 @@ async function toggleTicketTT(idx){
 async function pollJob(id,body){
   if(ticketPoll)clearInterval(ticketPoll);
   activeTicketJob=id;
-  setCancelBtn('c-t-cancel',id,()=>{clearInterval(ticketPoll);ticketPoll=null;activeTicketJob=null;setProg('c-t-prog',null);msg('c-t-msg','【余票抓价】任务已取消',false);});
-  ticketPoll=setInterval(async()=>{
+  // WHY: 句柄必须由本次调用独占。旧写法在回调里清全局 ticketPoll，若此时用户已发起新查询，
+  // 清掉的是新任务的定时器，新任务会静默停摆；旧 body 还会把新结果表覆盖回旧线路。
+  const iv=setInterval(async()=>{
+    if(activeTicketJob!==id){clearInterval(iv);return;}
     try{
       const j=await api('/api/jobs/'+id);
+      if(activeTicketJob!==id){clearInterval(iv);return;}
       setProg('c-t-prog',j.done,j.total);
       if(j.status==='running'){
         const pct=j.total?` (${Math.round(j.done*100/j.total)}%)`:'';
@@ -5127,12 +5158,15 @@ async function pollJob(id,body){
         loadRate();
         return;
       }
-      clearInterval(ticketPoll);ticketPoll=null;activeTicketJob=null;setCancelBtn('c-t-cancel',null);setProg('c-t-prog',null);
+      clearInterval(iv);if(ticketPoll===iv){ticketPoll=null;activeTicketJob=null;}
+      setCancelBtn('c-t-cancel',null);setProg('c-t-prog',null);
       await renderTickets(body);
       if(j.status==='cancelled'){msg('c-t-msg',`【余票抓价】任务已取消（已完成 ${j.done}/${j.total}）${actualDurTxt(j.elapsed_sec)}`,false);return;}
       msg('c-t-msg',`【余票抓价】爬取完成 ${j.done}/${j.total}${actualDurTxt(j.elapsed_sec)}`+(j.errors.length?`，失败 ${j.errors.length} 项：\n${j.errors.join('\n')}`:''));
-    }catch(e){clearInterval(ticketPoll);ticketPoll=null;activeTicketJob=null;setCancelBtn('c-t-cancel',null);setProg('c-t-prog',null);}
+    }catch(e){clearInterval(iv);if(ticketPoll===iv){ticketPoll=null;activeTicketJob=null;}setCancelBtn('c-t-cancel',null);setProg('c-t-prog',null);}
   },1000);
+  ticketPoll=iv;
+  setCancelBtn('c-t-cancel',id,()=>{clearInterval(iv);if(ticketPoll===iv){ticketPoll=null;activeTicketJob=null;}setProg('c-t-prog',null);msg('c-t-msg','【余票抓价】任务已取消',false);});
 }
 
 // ---------- 显示设置（第 5 选项卡交互） ----------
@@ -5408,13 +5442,20 @@ async function saveGeoRow(tc){
   const zoneV=tr.querySelector('[data-gf="zone"]').value.trim();
   const distV=tr.querySelector('[data-gf="rdist"]').value.trim();
   const hubV=tr.querySelector('[data-gf="hub"]').checked;
+  // WHY: type=number 下 1e999 会得到 Infinity，JSON.stringify 变成 null，但状态仍标 verified，
+  // 会写入“已验证但无坐标”的脏数据。这里先校验有限性与取值范围。
+  const latNum=latV===''?null:Number(latV);
+  const lonNum=lonV===''?null:Number(lonV);
+  const coordsOk=latNum!=null&&lonNum!=null&&Number.isFinite(latNum)&&Number.isFinite(lonNum)
+    &&Math.abs(latNum)<=90&&Math.abs(lonNum)<=180;
+  const distNum=distV===''?-1:Number(distV);
   try{
     await post('/api/geo/station/'+encodeURIComponent(tc),{
-      lat:latV===''?null:+latV,
-      lon:lonV===''?null:+lonV,
-      coord_status:(latV!==''&&lonV!=='')?'verified':'missing',
+      lat:coordsOk?latNum:null,
+      lon:coordsOk?lonNum:null,
+      coord_status:coordsOk?'verified':'missing',
       transit_zone_id:zoneV,
-      nearest_rail_stop_distance_m:distV===''?-1:+distV,
+      nearest_rail_stop_distance_m:(Number.isFinite(distNum)?Math.max(0,Math.trunc(distNum)):-1),
       is_major_hub:hubV
     });
     bumpRulesVersion();
@@ -5453,11 +5494,16 @@ async function startGeoCrawl(opts){
   msg('g-msg','【地理抓取】正在提交公共数据源抓取任务…');
   try{
     const r=await post('/api/geo/crawl/start',opts);
-    activeGeoJob=r.job_id;
-    setCancelBtn('g-cancel',r.job_id,()=>{clearInterval(geoPoll);geoPoll=null;activeGeoJob=null;setProg('g-prog',null);msg('g-msg','【地理抓取】已中断任务',false);});
+    const jobId=r.job_id;
+    activeGeoJob=jobId;
+    let iv=null;
+    setCancelBtn('g-cancel',jobId,()=>{if(iv)clearInterval(iv);if(geoPoll===iv)geoPoll=null;activeGeoJob=null;setProg('g-prog',null);msg('g-msg','【地理抓取】已中断任务',false);});
     const tick=async()=>{
+      // 旧任务的迟到 tick 只允许关闭自己的句柄
+      if(activeGeoJob!==jobId){if(iv)clearInterval(iv);return;}
       try{
-        const j=await api('/api/jobs/'+r.job_id);
+        const j=await api('/api/jobs/'+jobId);
+        if(activeGeoJob!==jobId){if(iv)clearInterval(iv);return;}
         renderJobLog($('g-log'),j);
         setProg('g-prog',j.done,j.total);
         if(j.status==='running'){
@@ -5465,7 +5511,7 @@ async function startGeoCrawl(opts){
           msg('g-msg',`【地理抓取】${j.done}/${j.total} (${pct}%)${etaTxt(j)}${j.current?' — '+j.current:''}`);
           return;
         }
-        clearInterval(geoPoll);geoPoll=null;activeGeoJob=null;setCancelBtn('g-cancel',null);setProg('g-prog',null);
+        clearInterval(iv);if(geoPoll===iv)geoPoll=null;activeGeoJob=null;setCancelBtn('g-cancel',null);setProg('g-prog',null);
         if(j.status==='cancelled'){msg('g-msg',`【地理抓取】任务已停止${actualDurTxt(j.elapsed_sec)}`,false);}
         else if(j.status==='error'){msg('g-msg',(j.error||'地理抓取失败')+actualDurTxt(j.elapsed_sec),false);}
         else{
@@ -5476,7 +5522,7 @@ async function startGeoCrawl(opts){
         }
         await loadGeoStatus();
         await loadGeoStations();
-      }catch(e){clearInterval(geoPoll);geoPoll=null;activeGeoJob=null;setCancelBtn('g-cancel',null);setProg('g-prog',null);msg('g-msg',e.message,false);}
+      }catch(e){clearInterval(iv);if(geoPoll===iv)geoPoll=null;activeGeoJob=null;setCancelBtn('g-cancel',null);setProg('g-prog',null);msg('g-msg',e.message,false);}
     };
     tick();
     geoPoll=setInterval(tick,1000);
@@ -5502,18 +5548,22 @@ async function startFacilitySync(force){
   msg('g-msg',force?'【换乘设施】正在提交全量刷新任务…':'【换乘设施】正在提交缺失站同步任务…');
   try{
     const r=await post('/api/geo/transfer_facilities/start',{force});
-    activeFacilityJob=r.job_id;
-    setCancelBtn('g-facility-cancel',r.job_id,()=>{clearInterval(facilityPoll);facilityPoll=null;activeFacilityJob=null;setProg('g-prog',null);msg('g-msg','【换乘设施】已中断任务',false);});
+    const jobId=r.job_id;
+    activeFacilityJob=jobId;
+    let iv=null;
+    setCancelBtn('g-facility-cancel',jobId,()=>{if(iv)clearInterval(iv);if(facilityPoll===iv)facilityPoll=null;activeFacilityJob=null;setProg('g-prog',null);msg('g-msg','【换乘设施】已中断任务',false);});
     const tick=async()=>{
+      if(activeFacilityJob!==jobId){if(iv)clearInterval(iv);return;}
       try{
-        const j=await api('/api/jobs/'+r.job_id);
+        const j=await api('/api/jobs/'+jobId);
+        if(activeFacilityJob!==jobId){if(iv)clearInterval(iv);return;}
         renderJobLog($('g-log'),j);setProg('g-prog',j.done,j.total);
         if(j.status==='running'){
           const pct=j.total?Math.round(j.done*100/j.total):0;
           msg('g-msg',`【换乘设施】${j.done}/${j.total} (${pct}%)${etaTxt(j)}${j.current?' — '+j.current:''}`);
           return;
         }
-        clearInterval(facilityPoll);facilityPoll=null;activeFacilityJob=null;setCancelBtn('g-facility-cancel',null);setProg('g-prog',null);
+        clearInterval(iv);if(facilityPoll===iv)facilityPoll=null;activeFacilityJob=null;setCancelBtn('g-facility-cancel',null);setProg('g-prog',null);
         if(j.status==='cancelled')msg('g-msg',`【换乘设施】任务已停止${actualDurTxt(j.elapsed_sec)}`,false);
         else if(j.status==='error')msg('g-msg',(j.error||'换乘设施同步失败')+actualDurTxt(j.elapsed_sec),false);
         else{
@@ -5522,7 +5572,7 @@ async function startFacilitySync(force){
           msg('g-msg',`【换乘设施完成】请求 ${res.requests||0} 次；标注 ${res.listed||0} 站，未标注 ${res.not_listed||0} 站，未知 ${res.unknown||0} 站${(res.errors||[]).length?'；部分批次失败，详见日志':''}${actualDurTxt(j.elapsed_sec)}`);
         }
         await loadGeoStatus();await loadGeoStations();
-      }catch(e){clearInterval(facilityPoll);facilityPoll=null;activeFacilityJob=null;setCancelBtn('g-facility-cancel',null);setProg('g-prog',null);msg('g-msg',e.message,false);}
+      }catch(e){clearInterval(iv);if(facilityPoll===iv)facilityPoll=null;activeFacilityJob=null;setCancelBtn('g-facility-cancel',null);setProg('g-prog',null);msg('g-msg',e.message,false);}
     };
     tick();facilityPoll=setInterval(tick,1000);
   }catch(e){setProg('g-prog',null);msg('g-msg',e.message,false);}

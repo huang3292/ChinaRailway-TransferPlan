@@ -1,5 +1,7 @@
 import gc
 import json
+import re
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -14,7 +16,7 @@ SAMPLES = ROOT / "samples"
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from app import db, fare, importer, parsers, transfer
+from app import crawler, db, fare, importer, parsers, transfer
 
 
 class TempDBTestCase(unittest.TestCase):
@@ -26,6 +28,13 @@ class TempDBTestCase(unittest.TestCase):
         db.close_conn()
         db.DB_PATH = Path(self._tmp.name) / "test.db"
         db.init_db()
+        # WHY: 爬虫是模块级单例，风控冷却与自适应间隔会跨用例残留；不清零会让后续用例
+        # 无谓等待数十秒（不是产品缺陷，但会把测试拖慢数倍）。
+        crawler.crawler._interval = crawler.MIN_INTERVAL
+        crawler.crawler._cooldown_until = 0.0
+        crawler.crawler._hit_streak = 0
+        crawler.crawler._ok_streak = 0
+        crawler.crawler._manual = None
 
     def tearDown(self):
         # WHY: 后台任务/HTTP 线程使用线程局部 SQLite 连接；必须等线程退出后再删临时库，
@@ -2034,11 +2043,11 @@ class TestNationwideTimetablesAndTicketsAPI(TempDBTestCase):
                     ("XHZ", "小站", "xz", "xz", "小市"),
                 ],
             )
-            # T_EXIST 已有完整时刻表，非 force 模式应自动跳过
-            conn.execute(
+            # T_EXIST 已有完整时刻表（至少两站、站序连续），非 force 模式应自动跳过
+            conn.executemany(
                 "INSERT INTO train_stops(train_no,station_train_code,train_date,station_no,station_name,telecode,arrive_time,start_time,enabled) "
-                "VALUES('T_EXIST','G999',?,1,'北京','BJP','----','07:00',1)",
-                (expected_tomorrow,),
+                "VALUES('T_EXIST','G999',?,?,'北京','BJP','----','07:00',1)",
+                [(expected_tomorrow, 1), (expected_tomorrow, 2)],
             )
 
         fail_once = {"SHH": True}
@@ -2053,7 +2062,13 @@ class TestNationwideTimetablesAndTicketsAPI(TempDBTestCase):
                 raise RuntimeError("临时超时")
             if tc == "XHZ":
                 # 权威空站（当日无图定停靠）在真实爬虫里由 parsers 判定后正常入库 parsed==0，
-                # 不再以“暂无数据”异常表达；异常一律视为真失败。
+                # 并写入 coverage=empty 作为“该站该日确实无车”的证据，不再以异常表达。
+                with db.tx() as conn:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO station_screen_coverage"
+                        "(station_telecode,service_date,status,fetched_at,raw_id) VALUES(?,?,'empty','',NULL)",
+                        (tc, d),
+                    )
                 return {"parsed": 0, "saved": 0}
             with db.tx() as conn:
                 conn.executemany(
@@ -2070,12 +2085,12 @@ class TestNationwideTimetablesAndTicketsAPI(TempDBTestCase):
         def fake_crawl_tt(tn, d, f, t):
             seen_tts.append((tn, d, f, t))
             with db.tx() as conn:
-                conn.execute(
+                conn.executemany(
                     "INSERT OR REPLACE INTO train_stops(train_no,station_train_code,train_date,station_no,station_name,telecode,arrive_time,start_time,enabled) "
-                    "VALUES(?,?,?,1,'北京','BJP','----','08:00',1)",
-                    (tn, "G101", d),
+                    "VALUES(?,?,?,?,'北京','BJP','----','08:00',1)",
+                    [(tn, "G101", d, 1), (tn, "G101", d, 2)],
                 )
-            return {"saved": 1}
+            return {"saved": 2}
 
         with mock.patch.object(cat.crawler, "crawl_stations", side_effect=fake_crawl_stations), \
              mock.patch.object(cat.crawler, "crawl_station_trains", side_effect=fake_crawl_screen), \
@@ -5396,6 +5411,300 @@ class TestResidualRiskFixes(TempDBTestCase):
         self.assertGreater(res["prune_stats"]["raw_cap"], 0, "超过硬上限必须计入 raw_cap")
         self.assertLessEqual(len(res["transfers"]), 2, "瘦身后原始命中不得超过上限")
         self.assertTrue(res["transfers"], "上限保护不应把方案全部清空")
+
+
+class TestSchemaV2AndPipelineFixes(TempDBTestCase):
+    """第八轮：schema 终版迁移、抓取时刻先后、空快照回放、时刻表完整性、限速与地理口径。"""
+
+    # ---------------- schema v2：UNIQUE 补齐 / NULL 归一 / 去重 ----------------
+
+    def _downgrade_table(self, table: str) -> None:
+        """把终版表降级为旧库形态（无 UNIQUE 约束）。
+
+        WHY: 老库是 CREATE TABLE IF NOT EXISTS 时代建的，缺 UNIQUE；这里用终版 DDL 去掉
+        UNIQUE 子句重建，才能真实复现“旧库升级”路径，而不是只在空库上建表。
+        """
+        legacy = re.sub(r",\s*\n\s*UNIQUE\([^)]*\)", "", db._table_ddl(table), count=1)
+        # 旧库的唯一键列是可空 TEXT（当时没有 NOT NULL DEFAULT ''），正是 NULL 让 ON CONFLICT 失效
+        for col in ("train_date", "from_telecode", "to_telecode",
+                    "from_station_no", "to_station_no", "seat_type"):
+            legacy = legacy.replace(f"{col} TEXT NOT NULL DEFAULT ''", f"{col} TEXT")
+        self.assertNotIn("UNIQUE(", legacy)
+        with db._write_lock, db.tx() as conn:
+            conn.execute(f"DROP TABLE {table}")
+            conn.execute(legacy)
+
+    def test_legacy_table_rebuild_restores_unique_and_dedupes(self):
+        self._downgrade_table("tickets")
+        with db._write_lock, db.tx() as conn:
+            # 旧库唯一键列可为 NULL，且缺 UNIQUE 时会累积重复行
+            conn.executemany(
+                "INSERT INTO tickets(train_no,station_train_code,train_date,from_telecode,to_telecode,"
+                "from_station_no,to_station_no,start_time,arrive_time,seats) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                [("T1", "G1", None, "XMS", "SHH", "01", "05", "08:00", "12:00", '{"ze":"1"}'),
+                 ("T1", "G1", None, "XMS", "SHH", "01", "05", "09:00", "13:00", '{"ze":"9"}')],
+            )
+
+        db.init_db()
+
+        got = db.rows("SELECT train_date,start_time,seats FROM tickets")
+        self.assertEqual(len(got), 1, "同一唯一键只保留最后一版（rowid 最大）")
+        self.assertEqual(got[0]["train_date"], "", "唯一键列上的 NULL 必须归一为空串")
+        self.assertEqual(got[0]["start_time"], "09:00")
+        self.assertEqual(got[0]["seats"], '{"ze":"9"}')
+        self.assertEqual(db.rows("PRAGMA user_version")[0]["user_version"], db.SCHEMA_VERSION)
+        self.assertTrue(db._has_unique_key(
+            db.get_conn(), "tickets",
+            ("train_no", "train_date", "from_telecode", "to_telecode")))
+        # 重建表会连带删除索引，必须补回，否则按查询键检索退化为全表扫描
+        idx = {r["name"] for r in db.rows(
+            "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='tickets'")}
+        self.assertIn("idx_tk_query", idx)
+        # 约束生效后，重复键必须由数据库拒绝，而不是靠调用方自觉
+        with self.assertRaises(sqlite3.IntegrityError):
+            with db.tx() as conn:
+                conn.execute(
+                    "INSERT INTO tickets(train_no,station_train_code,train_date,from_telecode,"
+                    "to_telecode,from_station_no,to_station_no) VALUES('T1','G1','','XMS','SHH','01','05')")
+
+    # ---------------- 抓取时刻：新不盖旧 ----------------
+
+    @staticmethod
+    def _ticket_rec(seats: str, start: str, date=None) -> dict:
+        return {
+            "train_no": "T1", "station_train_code": "G1", "train_date": date,
+            "from_telecode": "xms", "to_telecode": "shh",
+            "from_station_no": "01", "to_station_no": "05",
+            "start_time": start, "arrive_time": "13:00", "duration": "300",
+            "can_web_buy": "Y", "seat_types": "ze", "seats": {"ze": seats},
+            "exchange_train_flag": "", "dw_flag": "", "train_flag": "",
+        }
+
+    def test_newer_fetched_at_wins_and_key_columns_are_normalized(self):
+        with db.tx() as conn:
+            importer._save_with_conn(conn, "left_ticket", [self._ticket_rec("9", "09:00")], 1,
+                                     fetched_at="2026-11-21T10:00:00")
+        with db.tx() as conn:
+            # 迟到的旧快照（并发抓取/重放）不得覆盖更新的快照
+            importer._save_with_conn(conn, "left_ticket", [self._ticket_rec("1", "08:00")], 2,
+                                     fetched_at="2026-11-21T09:00:00")
+
+        row = db.rows("SELECT seats,start_time,train_date,from_telecode,raw_id FROM tickets")[0]
+        self.assertEqual(json.loads(row["seats"]), {"ze": "9"})
+        self.assertEqual(row["start_time"], "09:00")
+        self.assertEqual(row["train_date"], "", "缺 train_date 必须落空串，否则唯一键失效")
+        self.assertEqual(row["from_telecode"], "XMS", "电报码统一大写")
+        self.assertEqual(row["raw_id"], 1)
+
+        # 同一抓取时刻重复导入幂等（>=），更新快照正常覆盖
+        with db.tx() as conn:
+            importer._save_with_conn(conn, "left_ticket", [self._ticket_rec("8", "08:30")], 3,
+                                     fetched_at="2026-11-21T10:00:00")
+        with db.tx() as conn:
+            importer._save_with_conn(conn, "left_ticket", [self._ticket_rec("7", "07:30")], 4,
+                                     fetched_at="2026-11-21T11:00:00")
+        rows = db.rows("SELECT seats,raw_id FROM tickets")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(json.loads(rows[0]["seats"]), {"ze": "7"})
+        self.assertEqual(rows[0]["raw_id"], 4)
+
+        def price(sno, price_val):
+            return {"train_no": "T1", "station_train_code": "G1", "train_date": None,
+                    "from_station_no": sno, "to_station_no": "10", "seat_type": "ze",
+                    "seat_name": "二等座", "price": price_val}
+
+        with db.tx() as conn:
+            importer._save_with_conn(conn, "price", [price(5, 100.0)], 1,
+                                     fetched_at="2026-11-21T10:00:00")
+        with db.tx() as conn:
+            importer._save_with_conn(conn, "price", [price("05", 55.5)], 2,
+                                     fetched_at="2026-11-21T09:30:00")
+        pr = db.rows("SELECT price,from_station_no,train_date FROM prices")
+        self.assertEqual(len(pr), 1, "站序 zfill 对齐后必须命中原唯一键")
+        self.assertEqual(pr[0]["price"], 100.0)
+        self.assertEqual(pr[0]["from_station_no"], "05")
+        self.assertEqual(pr[0]["train_date"], "")
+
+    # ---------------- 空快照回放不得复活旧车次 ----------------
+
+    def test_replay_empty_screen_clears_rows_and_marks_coverage_empty(self):
+        screen = json.dumps({"data": [{
+            "station_telecode": "XMS", "station_name": "厦门", "station_train_code": "G1",
+            "train_no": "TNG1", "station_train_date": "2026-11-21", "station_no": 1,
+            "arrive_time": "08:00", "start_time": "08:05",
+            "start_station_name": "厦门", "end_station_name": "福州"}], "errorMsg": ""},
+            ensure_ascii=False)
+        params = json.dumps({"station": "XMS", "date": "20261121"})
+        importer.replay_screen(screen, params, 1, "2026-11-21T08:00:00")
+        self.assertEqual(db.rows("SELECT COUNT(*) c FROM station_trains")[0]["c"], 1)
+        # 上下文日期 8 位数字也要归一
+        self.assertEqual(db.rows("SELECT status FROM station_screen_coverage")[0]["status"], "ok")
+
+        # 空大屏是权威结果：回放必须删掉该站该日旧行，并写 coverage=empty
+        empty = json.dumps({"data": None, "errorMsg": "无数据"}, ensure_ascii=False)
+        importer.replay_screen(empty, params, 2, "2026-11-21T09:00:00")
+        self.assertEqual(db.rows("SELECT COUNT(*) c FROM station_trains")[0]["c"], 0)
+        cov = db.rows("SELECT service_date,status,raw_id FROM station_screen_coverage")
+        self.assertEqual([(c["service_date"], c["status"], c["raw_id"]) for c in cov],
+                         [("2026-11-21", "empty", 2)])
+
+    # ---------------- 时刻表完整性 ----------------
+
+    def test_timetable_completeness_detects_truncated_snapshot(self):
+        import crawl_all_timetables as cat
+
+        def stops(tn, nos):
+            return [(tn, f"G{tn[-1]}", "2026-11-21", no, f"站{no}", f"S{no}", "----", "08:00")
+                    for no in nos]
+
+        with db.tx() as conn:
+            conn.executemany(
+                "INSERT INTO train_stops(train_no,station_train_code,train_date,station_no,"
+                "station_name,telecode,arrive_time,start_time,enabled) VALUES(?,?,?,?,?,?,?,?,1)",
+                stops("T_FULL", [1, 2, 3]) + stops("T_TRUNC", [1, 2, 4]) + stops("T_SINGLE", [1]),
+            )
+        comp = cat.timetable_completeness()
+        self.assertTrue(comp["T_FULL"])
+        self.assertFalse(comp["T_TRUNC"], "停站数 < 最大站序 = 截断，必须重爬")
+        self.assertFalse(comp["T_SINGLE"], "单站时刻表无意义，不算完整")
+
+        with db.tx() as conn:
+            conn.executemany(
+                "INSERT INTO station_trains(station_telecode,station_name,query_date,"
+                "station_train_code,train_no,station_train_date,station_no) VALUES(?,?,?,?,?,?,1)",
+                [("XMS", "厦门", "2026-11-21", f"G{i}", f"T_{n}", "2026-11-21")
+                 for i, n in enumerate(("FULL", "TRUNC", "SINGLE", "NEW"), 1)],
+            )
+        got = {t["train_no"] for t in cat.collect_timetable_targets("2026-11-21", None, False, force=False)}
+        self.assertEqual(got, {"T_TRUNC", "T_SINGLE", "T_NEW"})
+        # force=True 时完整性不再作为跳过依据
+        forced = {t["train_no"] for t in cat.collect_timetable_targets("2026-11-21", None, False, force=True)}
+        self.assertIn("T_FULL", forced)
+
+    # ---------------- 限速：地板/天花板/冷却 ----------------
+
+    def test_rate_limit_floor_ceiling_and_cooldown(self):
+        c = crawler.crawler
+        self.assertGreaterEqual(crawler.MIN_INTERVAL, 1.0, "默认间隔不能快于 1 QPS")
+        self.assertGreaterEqual(crawler.MIN_FLOOR, 1.0, "手工最快也不得突破 1 QPS")
+
+        st = c.set_rate("manual", 0.1)
+        self.assertEqual(st["mode"], "manual")
+        self.assertEqual(st["manual_interval"], crawler.MIN_FLOOR, "过快的手工值必须抬到地板")
+        st = c.set_rate("manual", 1e9)
+        self.assertEqual(st["manual_interval"], crawler.MAX_CEIL, "过慢的手工值必须压到天花板")
+        self.assertEqual(st["ceiling"], crawler.MAX_CEIL)
+
+        before = c.status()["throttled_events"]
+        c._interval = crawler.MIN_INTERVAL
+        c._note_throttled(cooldown=False)  # 纯网络抖动：只放大间隔，不冷却
+        self.assertGreater(c._interval, crawler.MIN_INTERVAL)
+        self.assertEqual(c.status()["cooldown_remaining"], 0)
+
+        c._note_throttled(retry_after=4.0)  # 风控：按 Retry-After 冷却
+        self.assertGreaterEqual(c.status()["cooldown_remaining"], 3.0)
+        c._note_throttled()  # 无 Retry-After 时指数退避叠加，不会缩短已有冷却
+        self.assertGreaterEqual(c.status()["cooldown_remaining"], 3.0)
+        c._note_throttled(retry_after=1e6)  # 荒谬值封顶，防止被锁死
+        self.assertLessEqual(c.status()["cooldown_remaining"], crawler.COOLDOWN_MAX)
+        self.assertEqual(c.status()["throttled_events"] - before, 3, "纯网络抖动不计入风控事件")
+
+        st = c.set_rate("auto")  # 回到自动模式立即解除冷却
+        self.assertEqual(st["mode"], "auto")
+        self.assertEqual(st["cooldown_remaining"], 0)
+
+    def test_search_param_limit_cap(self):
+        from app import main as main_mod
+
+        with self.assertRaises(main_mod.HTTPException) as ctx:
+            main_mod._validate_search_params("2026-11-21", 2, 60, None, "balanced", None, None,
+                                             limit=transfer.MAX_RESULT_LIMIT + 1)
+        self.assertEqual(ctx.exception.status_code, 400)
+        self.assertIn(str(transfer.MAX_RESULT_LIMIT), ctx.exception.detail)
+        # 上限本身与“不设上限”都必须放行
+        main_mod._validate_search_params("2026-11-21", 2, 60, None, "balanced", None, None,
+                                         limit=transfer.MAX_RESULT_LIMIT)
+        main_mod._validate_search_params("2026-11-21", 2, 60, None, "balanced", None, None, limit=0)
+        with self.assertRaises(main_mod.HTTPException) as ctx2:
+            main_mod._validate_search_params("2026-11-21", 2, 60, None, "balanced", None, None, limit=-1)
+        self.assertEqual(ctx2.exception.status_code, 400)
+
+    # ---------------- 地理口径：枢纽覆盖 / 同城回退 / 自适应离群 ----------------
+
+    def _seed(self, tc: str, name: str, city: str, *, lat=None, lon=None,
+              status: str = "ok", src: str = "overpass", hub=None):
+        with db.tx() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO stations(telecode,name,city,pinyin,short) VALUES(?,?,?,?,?)",
+                (tc, name, city, tc.lower(), tc.lower()))
+        if lat is not None and lon is not None:
+            db.update_station_coords(tc, lat, lon, source=src, status=status,
+                                     confidence=0.9, is_major_hub=hub)
+
+    def _geo_index(self):
+        from app import geo
+        return geo.StationGeoIndex(db.rows("SELECT * FROM stations"), [],
+                                   [], geo.load_transit_cities())
+
+    def test_effective_hub_override_beats_default_name_list(self):
+        from app import geo
+
+        self.assertTrue(geo.effective_hub(0, None, "上海虹桥"))
+        self.assertTrue(geo.effective_hub(0, None, "上海虹桥站"))
+        self.assertFalse(geo.effective_hub(0, 0, "上海虹桥"), "人工关闭必须能压过默认站名清单")
+        self.assertTrue(geo.effective_hub(0, 1, "某某小站"))
+        self.assertTrue(geo.effective_hub(1, None, "某某小站"))
+
+        # update_station_coords 只写 hub_override，不动物化列 is_major_hub
+        self._seed("SHH", "上海虹桥", "上海", lat=31.19, lon=121.31, status="verified", hub=False)
+        row = db.rows("SELECT is_major_hub, hub_override FROM stations WHERE telecode='SHH'")[0]
+        self.assertEqual(row["is_major_hub"], 0)
+        self.assertEqual(row["hub_override"], 0)
+        self.assertFalse(self._geo_index().is_hub["SHH"], "显式关闭枢纽必须生效")
+        # 后续坐标更新不传 is_major_hub 时必须保留既有人工意图
+        db.update_station_coords("SHH", 31.20, 121.32, source="overpass", status="ok")
+        self.assertEqual(
+            db.rows("SELECT hub_override FROM stations WHERE telecode='SHH'")[0]["hub_override"], 0)
+
+    def test_cross_city_fallback_gated_by_distance_and_spread(self):
+        self._seed("AAA", "甲站A", "甲市", lat=30.00, lon=120.00)
+        self._seed("BBB", "甲站B", "甲市", lat=30.60, lon=120.00)  # ~67km
+        self._seed("CCC", "甲站C", "甲市", lat=30.05, lon=120.00)  # ~5.5km
+        self._seed("DDD", "乙站D", "乙市")                         # 无坐标
+        self._seed("EEE", "乙站E", "乙市", lat=30.00, lon=120.00)
+        self._seed("FFF", "乙站F", "乙市", lat=40.00, lon=120.00)  # 与 E 相距 ~1100km
+        self._seed("GGG", "丙站G", "丙市")                         # 整城无坐标
+
+        idx = self._geo_index()
+        self.assertTrue(idx.fallback_allowed("甲市", "AAA", "CCC"))
+        self.assertFalse(idx.fallback_allowed("甲市", "AAA", "BBB"), "同城但相距 >60km 不得当作可换乘")
+        self.assertFalse(idx.fallback_allowed("乙市", "DDD", "EEE"), "城市跨度 >100km 时缺坐标不得回退")
+        self.assertTrue(idx.fallback_allowed("丙市", "GGG", "AAA"), "整城无坐标保持原行为（由开关控制）")
+
+    def test_coord_audit_threshold_adapts_to_city_spread(self):
+        from app import geo
+
+        # 呼伦贝尔型：站点沿东西向铺开 300+km，都是真实同城站 —— 固定 150km 阈值会误伤
+        for i, lon in enumerate((120.0, 121.5, 122.5, 123.5, 125.0), 1):
+            self._seed(f"HL{i}", f"呼站{i}", "呼伦贝尔市", lat=49.0, lon=lon)
+        # 紧凑型：本该同城的 3 站都在 3km 内，另有一个 300km 外的错坐标
+        self._seed("P1", "紧站1", "紧凑市", lat=30.0, lon=120.0)
+        self._seed("P2", "紧站2", "紧凑市", lat=30.02, lon=120.0)
+        self._seed("P3", "紧站3", "紧凑市", lat=30.0, lon=120.03)
+        self._seed("P4", "错站", "紧凑市", lat=32.7, lon=120.0)
+
+        geo.audit_station_coords()
+
+        hl = {r["telecode"]: r["coord_status"]
+              for r in db.rows("SELECT telecode,coord_status FROM stations WHERE telecode LIKE 'HL%'")}
+        self.assertEqual(len(hl), 5)
+        self.assertTrue(all(s == "ok" for s in hl.values()), f"大跨度地级市不应被标疑：{hl}")
+        pk = {r["telecode"]: (r["coord_status"], r["coord_issue"])
+              for r in db.rows("SELECT telecode,coord_status,coord_issue FROM stations WHERE telecode LIKE 'P%'")}
+        self.assertEqual(pk["P4"][0], "suspect")
+        self.assertIn("city_outlier", pk["P4"][1])
+        for tc in ("P1", "P2", "P3"):
+            self.assertEqual(pk[tc][0], "ok", f"{tc} 属同城正常站，不应被判离群")
 
 
 if __name__ == "__main__":

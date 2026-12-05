@@ -239,17 +239,20 @@ def _tk_conflict(train_no: str, key: tuple, real_tk: dict, tk_day_trains: dict |
 
 
 _style_cache = {"ver": None, "map": {}, "meta": {}}
+_style_lock = threading.Lock()
 
 
-def _train_meta_maps() -> dict:
-    """车站大屏车型与 train_flag 共享只读缓存（以 db.data_version() 为失效键）。
-
-    WHY: 车型仅存在于车站大屏（普速写于 jiaolu_train_style），且同一车次在不同日期或
-    不同接口的 12 位 train_no 末 2 位版本码可能不同；因此除精确 train_no 外同时索引
-    10 位车次根(tn[:10]) 与大写车次号(station_train_code) 作只读外观兜底，绝不用于停站/票价关联。
-    """
+def _style_snapshot() -> dict:
+    """整对象原子替换：先建好新快照再一次性赋值，读者不会看到“版本已新、数据仍旧”的中间态。"""
+    global _style_cache
     ver = db.data_version()
-    if _style_cache["ver"] != ver:
+    snap = _style_cache
+    if snap["ver"] == ver:
+        return snap
+    with _style_lock:
+        snap = _style_cache
+        if snap["ver"] == ver:
+            return snap
         m = {}
         style_root = {}
         style_code = {}
@@ -278,23 +281,35 @@ def _train_meta_maps() -> dict:
                     flag_root[rt] = tf_s
                 if cu:
                     flag_code[cu] = tf_s
-        _style_cache["ver"] = ver
-        _style_cache["map"] = m
-        _style_cache["meta"] = {
-            "style_tn": m,
-            "style_root": style_root,
-            "style_code": style_code,
-            "flag_tn": flag_tn,
-            "flag_root": flag_root,
-            "flag_code": flag_code,
+        snap = {
+            "ver": ver,
+            "map": m,
+            "meta": {
+                "style_tn": m,
+                "style_root": style_root,
+                "style_code": style_code,
+                "flag_tn": flag_tn,
+                "flag_root": flag_root,
+                "flag_code": flag_code,
+            },
         }
-    return _style_cache["meta"]
+        _style_cache = snap
+    return snap
+
+
+def _train_meta_maps() -> dict:
+    """车站大屏车型与 train_flag 共享只读缓存（以 db.data_version() 为失效键）。
+
+    WHY: 车型仅存在于车站大屏（普速写于 jiaolu_train_style），且同一车次在不同日期或
+    不同接口的 12 位 train_no 末 2 位版本码可能不同；因此除精确 train_no 外同时索引
+    10 位车次根(tn[:10]) 与大写车次号(station_train_code) 作只读外观兜底，绝不用于停站/票价关联。
+    """
+    return _style_snapshot()["meta"]
 
 
 def _style_map() -> dict:
     """train_no -> 车底车型（如 CR400BF-Z/CRH380A/25G）。"""
-    _train_meta_maps()
-    return _style_cache["map"]
+    return _style_snapshot()["map"]
 
 
 def _lookup_train_meta(
@@ -342,12 +357,20 @@ def _lookup_train_meta(
 
 
 _stop_names_cache = {"ver": None, "by_tn": {}, "by_root": {}, "by_code": {}}
+_stop_names_lock = threading.Lock()
 
 
 def _stop_names_maps() -> dict:
     """车次全序停站名只读缓存（以 db.data_version() 失效），专供运行线路拓扑消歧。"""
+    global _stop_names_cache
     ver = db.data_version()
-    if _stop_names_cache["ver"] != ver:
+    snap = _stop_names_cache
+    if snap["ver"] == ver:
+        return snap
+    with _stop_names_lock:
+        snap = _stop_names_cache
+        if snap["ver"] == ver:
+            return snap
         by_tn: dict[str, list[str]] = {}
         by_root: dict[str, list[str]] = {}
         by_code: dict[str, list[str]] = {}
@@ -380,11 +403,9 @@ def _stop_names_maps() -> dict:
             if sname:
                 cur_stops.append(sname)
         _flush()
-        _stop_names_cache["ver"] = ver
-        _stop_names_cache["by_tn"] = by_tn
-        _stop_names_cache["by_root"] = by_root
-        _stop_names_cache["by_code"] = by_code
-    return _stop_names_cache
+        snap = {"ver": ver, "by_tn": by_tn, "by_root": by_root, "by_code": by_code}
+        _stop_names_cache = snap
+    return snap
 
 
 def _lookup_stop_names(
@@ -2219,6 +2240,10 @@ def _search_timetable(trains, fkeys, tkeys, base, min_wait, max_wait, prices, se
 # ---------- 多程换乘（3 程及以上，每日开行假设） ----------
 MAX_TOTAL_MIN = 2880   # 总行程上限（分钟，48 小时），防止组合爆炸
 FRONTIER_K = 8         # 每个站每层保留的最优到达状态数（剪枝）
+# WHY: limit=0 原本表示“不限”，但两段换乘实测可达 37 万条、JSON 数百 MB，会把服务端与
+# 浏览器一起拖死。这里给出防御性硬上限（正常查询 1000 条即可），全量需求请配合
+# max_legs/prune_level 收窄后再取，而不是靠 limit=0。
+MAX_RESULT_LIMIT = 20000
 # unbounded 帧不按时间/束宽截断，命中数随车次密度线性增长（数百车次 × 4 程可达十万级）。
 # 这里只做内存保护：到顶时按总时长排序保留前一半，最差方案先出局，正常量级远不触发。
 RAW_RESULTS_HARD_CAP = 150_000
@@ -4420,6 +4445,8 @@ def search(from_q: str, to_q: str, date: str,
            allow_provinces: str | list[str] = "",
            exclude_provinces: str | list[str] = "",
            block_unknown_prov: bool = False) -> dict:
+    # limit 归一：0/负数视为“尽量多”，但始终受 MAX_RESULT_LIMIT 保护。
+    limit = MAX_RESULT_LIMIT if not limit or limit < 0 else min(int(limit), MAX_RESULT_LIMIT)
     preset = PRUNE_PRESETS.get(prune_level, PRUNE_PRESETS["balanced"])
     eff_fk = frontier_k if frontier_k is not None else preset["frontier_k"]
     eff_max_total = max_total_min if max_total_min is not None else preset["max_total_min"]

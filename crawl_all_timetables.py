@@ -57,8 +57,9 @@ def normalize_date(s: str | None) -> str:
     s = s.strip()
     if len(s) == 8 and s.isdigit():
         return f"{s[:4]}-{s[4:6]}-{s[6:]}"
-    datetime.strptime(s, "%Y-%m-%d")
-    return s
+    # WHY: strptime 接受 2026-1-1 这类非补零写法，但库内所有日期比较都是字符串比较，
+    # 原样保存会让“当天爬过的数据查不到、清库也清不掉”。这里统一回写标准写法。
+    return datetime.strptime(s, "%Y-%m-%d").strftime("%Y-%m-%d")
 
 
 def ts() -> str:
@@ -229,6 +230,28 @@ def select_target_stations(station_spec: str, offset: int, limit: int, *,
     return stations
 
 
+def timetable_completeness() -> dict[str, bool]:
+    """库内每个车次“最新一版时刻表是否完整”。
+
+    WHY: 以 train_no 是否存在任意行为判据，会把截断/半截写入的时刻表永久当成已抓，
+    导致该车次在 --phase timetables / --all-db-trains / init_crawl 中再也补不齐。
+    完整性判据：最新 train_date 那一版的停站数 == 最大站序，且至少 2 站。
+    """
+    out: dict[str, bool] = {}
+    for r in db.rows(
+        """WITH latest AS (
+               SELECT train_no, MAX(train_date) AS d
+               FROM train_stops WHERE train_no IS NOT NULL GROUP BY train_no
+           )
+           SELECT ts.train_no AS tn, COUNT(*) AS c, MAX(ts.station_no) AS mx
+           FROM train_stops ts
+           JOIN latest l ON l.train_no = ts.train_no AND l.d = ts.train_date
+           GROUP BY ts.train_no"""
+    ):
+        out[r["tn"]] = bool(r["c"] == r["mx"] and r["c"] >= 2)
+    return out
+
+
 def collect_timetable_targets(
     date: str,
     target_telecodes: list[str] | None,
@@ -266,10 +289,7 @@ def collect_timetable_targets(
 
     existing_tt: set[str] = set()
     if not force:
-        existing_tt = {
-            r["train_no"]
-            for r in db.rows("SELECT DISTINCT train_no FROM train_stops WHERE train_no IS NOT NULL")
-        }
+        existing_tt = {tn for tn, ok in timetable_completeness().items() if ok}
 
     rank_map = {"G": 0, "C": 0, "D": 0, "X": 0, "Z": 1, "T": 1, "N": 1, "K": 1, "V": 1, "S": 3}
     items = [r for r in rows if r["train_no"] not in existing_tt]
@@ -405,7 +425,7 @@ def run_crawl(
             done_st = set() if force else set(state["done_stations"])
             failed_st = set() if (force or retry_errors) else set(state["failed_stations"])
             db_done_st: set[str] = set()
-            if skip_db_screens and not force:
+            if not force:
                 # WHY: 权威空站（当日无车）在 station_trains 里没有任何行，只在覆盖表留下
                 # status='empty'；只查 station_trains 会让这些站每次换日期都被当成“没抓过”重抓。
                 db_done_st = {
@@ -421,7 +441,13 @@ def run_crawl(
             todo_stations = []
             for s in target_stations:
                 tc = s["telecode"]
-                if tc in done_st or tc in failed_st or tc in db_done_st:
+                if tc in failed_st:
+                    summary["screens_skipped"] += 1
+                    continue
+                # WHY: 断点状态与库内证据必须互相印证。清库/换库后 state 仍记着“已完成”，
+                # 只看状态会把整站静默跳过；只有“状态完成 且 库内确有该站该日记录”才可信。
+                # 反过来，库内有记录但状态未完成，说明上次可能半途中断，重抓是幂等的。
+                if tc in db_done_st and (tc in done_st or skip_db_screens):
                     summary["screens_skipped"] += 1
                     continue
                 todo_stations.append(s)
@@ -479,10 +505,16 @@ def run_crawl(
 
             done_tt = set() if force else set(state["done_trains"])
             failed_tt = set() if (force or retry_errors) else set(state["failed_trains"])
+            completeness = timetable_completeness()
             todo_trains = []
             for r in targets:
                 tn = r["train_no"]
-                if tn in done_tt or tn in failed_tt:
+                if tn in failed_tt:
+                    summary["timetables_skipped"] += 1
+                    continue
+                # WHY: state 记着“已完成”但库内没有该车次（清库/换库）或只有半截时刻表时，
+                # 必须重抓；只有“状态完成 且 库内确有记录 且 完整”才跳过。
+                if tn in done_tt and tn in completeness and completeness[tn]:
                     summary["timetables_skipped"] += 1
                     continue
                 todo_trains.append(r)
@@ -592,7 +624,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--limit", type=int, default=0, help="最多爬取车站数量（0 表示不限）")
     p.add_argument("--skip-stations-sync", action="store_true", help="跳过启动时联网更新 station_name.js")
     p.add_argument("--rate", choices=("auto", "manual"), default="auto", help="限速模式（默认 auto）")
-    p.add_argument("--interval", type=float, default=None, help="指定固定请求间隔秒数（0.4-12.0，传入即启用手动限速）")
+    p.add_argument("--interval", type=float, default=None, help="指定固定请求间隔秒数（1.0-30.0，传入即启用手动限速）")
     p.add_argument("--force", action="store_true", help="忽略断点与库内已有时刻表，强制重新抓取")
     p.add_argument("--retry-errors", action="store_true", help="续爬时重试上次失败的车站与车次")
     p.add_argument("--skip-db-screens", action="store_true", help="若某站当日已有 station_trains 记录则跳过重抓大屏")

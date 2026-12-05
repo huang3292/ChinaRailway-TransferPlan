@@ -14,6 +14,7 @@ import os
 import re
 import signal
 import sys
+import traceback
 import types
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -21,6 +22,9 @@ from pathlib import Path
 from typing import Any, Union, get_args, get_origin, get_type_hints
 
 from . import db, main
+
+# 上传留档（站名表/大屏 JSON）实测最大十几 MB；限制单请求体避免一条连接占满内存。
+MAX_BODY_BYTES = 32 * 1024 * 1024
 
 
 def _collect_mounts():
@@ -134,7 +138,10 @@ def create_server(host: str = "0.0.0.0", port: int = 3000) -> ThreadingHTTPServe
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
-            self.wfile.write(data)
+            # WHY: HTTP/1.1 keep-alive 下 HEAD 响应按 RFC 不得有 body；继续写会让这 N 字节
+            # 残留在缓冲里，被客户端当作下一个响应的起始，导致连接帧错位。
+            if getattr(self, "command", "") != "HEAD":
+                self.wfile.write(data)
 
         def _send_json(self, status: int, obj: Any):
             raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -153,8 +160,8 @@ def create_server(host: str = "0.0.0.0", port: int = 3000) -> ThreadingHTTPServe
                             target = (Path(sf.directory) / rel).resolve()
                             root = Path(sf.directory).resolve()
                             if (target == root or root in target.parents) and target.is_file():
-                                data = target.read_bytes() if method == "GET" else b""
-                                self._send_bytes(200, data, _guess_mime(target))
+                                # HEAD 也要读文件，Content-Length 才与 GET 一致（body 由 _send_bytes 抑制）
+                                self._send_bytes(200, target.read_bytes(), _guess_mime(target))
                                 return
 
                 # 2) 匹配路由
@@ -174,7 +181,19 @@ def create_server(host: str = "0.0.0.0", port: int = 3000) -> ThreadingHTTPServe
                 path_params, endpoint, sig, hints = matched
                 query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
 
-                content_len = int(self.headers.get("Content-Length") or 0)
+                # WHY: 没有上限的 Content-Length 会让单连接占住大内存；chunked 请求无
+                # Content-Length，若不拒绝会被当成空 body，静默变成 422 而丢掉真实数据。
+                if (self.headers.get("Transfer-Encoding") or "").lower().strip() == "chunked":
+                    self._send_json(411, {"detail": "不支持 chunked 请求，请带 Content-Length"})
+                    return
+                try:
+                    content_len = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    self._send_json(400, {"detail": "Content-Length 非法"})
+                    return
+                if content_len > MAX_BODY_BYTES:
+                    self._send_json(413, {"detail": f"请求体过大（上限 {MAX_BODY_BYTES // 1024 // 1024} MB）"})
+                    return
                 body = self.rfile.read(content_len) if content_len > 0 else b""
                 ctype = self.headers.get("Content-Type", "")
 
@@ -233,8 +252,7 @@ def create_server(host: str = "0.0.0.0", port: int = 3000) -> ThreadingHTTPServe
                     if not fpath.is_file():
                         self._send_json(404, {"detail": "File Not Found"})
                         return
-                    data = fpath.read_bytes() if method != "HEAD" else b""
-                    self._send_bytes(200, data, _guess_mime(fpath))
+                    self._send_bytes(200, fpath.read_bytes(), _guess_mime(fpath))
                 else:
                     self._send_json(200, res)
             except main.HTTPException as e:
@@ -242,7 +260,10 @@ def create_server(host: str = "0.0.0.0", port: int = 3000) -> ThreadingHTTPServe
             except ValueError as e:
                 self._send_json(400, {"detail": str(e)})
             except Exception as e:
-                self._send_json(500, {"detail": str(e)})
+                # WHY: 内部异常原文（SQL 报错、绝对路径、第三方异常）不应回显给前端；
+                # 打到 stderr 供排障，响应只给通用信息。
+                traceback.print_exc()
+                self._send_json(500, {"detail": f"服务器内部错误（{type(e).__name__}），详见服务端日志"})
             finally:
                 db.close_conn()
 
