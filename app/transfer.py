@@ -806,6 +806,61 @@ def _plan_not_running(p: dict) -> bool:
     return any(l.get("service_check") == "not_running" for l in p.get("legs") or [])
 
 
+# 跨引擎同车观测的合并窗口（分钟）：大屏分钟截断与时刻表最多差 1–2 分钟
+NEAR_DEPART_MIN = 2
+
+
+def _canon_leg_train(l: dict) -> str:
+    """车次归一：改号兼容下同一物理车次可能同时存在旧 train_no 与实时车次号。"""
+    return str(l.get("live_train_no") or l.get("train_no") or "")
+
+
+def _canon_leg_station(l: dict, side: str, name_to_code: dict | None = None) -> str:
+    """站名归一：优先电报码，缺码时用 name→telecode 映射，最后退回站名本身。
+
+    WHY: 大屏观测有时缺电报码、时刻表侧有码，直接比较 “北京南”/“VNP” 会判成两站，
+    同一趟车于是在两个引擎里各留一条，前端出现重复行。
+    """
+    tc = l.get(f"{side}_telecode") or (name_to_code or {}).get(l.get(side) or "")
+    return str(tc or l.get(side) or "").strip().upper()
+
+
+def _merge_near_duplicate_departures(plans: list[dict], name_to_code: dict | None,
+                                     rank_key) -> list[dict]:
+    """合并“同车次 + 同归一化首末站 + 发车时刻相差 ≤2 分钟”的跨引擎重复观测。
+
+    WHY: 大屏与时刻表对同一趟车的发车分钟可能差 1–2 分钟（大屏为整点/分钟截断），
+    只按精确时刻去重会留下两行一模一样的产品；而相差较多的同车次仍可能是不同班次，
+    因此只在 2 分钟窗口内合并，并保留 rank 更优（有票价/非推算）的那条。
+    注意 _epoch 的单位是分钟，阈值必须用分钟而不是秒。
+    """
+    buckets: dict[tuple, list[dict]] = {}
+    for p in plans:
+        legs = p.get("legs") or []
+        if not legs:
+            continue
+        l0 = legs[0]
+        buckets.setdefault((_canon_leg_train(l0), _canon_leg_station(l0, "from", name_to_code),
+                            _canon_leg_station(l0, "to", name_to_code)), []).append(p)
+    merged: list[dict] = []
+    for grp in buckets.values():
+        grp.sort(key=lambda p: _epoch(p["legs"][0]["depart"]))
+        keep: list[dict] = []
+        for p in grp:
+            d = _epoch(p["legs"][0]["depart"])
+            dup_idx = None
+            for i, q in enumerate(keep):
+                if abs(_epoch(q["legs"][0]["depart"]) - d) <= NEAR_DEPART_MIN:
+                    dup_idx = i
+                    break
+            if dup_idx is None:
+                keep.append(p)
+            elif rank_key(p) < rank_key(keep[dup_idx]):
+                keep[dup_idx] = p
+        merged.extend(keep)
+    return merged
+
+
 def _limit_bucket(items: list[dict], budget: int) -> list[dict]:
     """按额度截断，并为“当日不开行”方案保留不超过 10% 的展示名额。
 
@@ -4405,21 +4460,28 @@ def search(from_q: str, to_q: str, date: str,
                 1 if p.get("date_assumed") else 0)
 
     def _canon_tn(l: dict) -> str:
-        return l.get("live_train_no") or l["train_no"]
+        return _canon_leg_train(l)
+
+    def _canon_st(l: dict, side: str) -> str:
+        return _canon_leg_station(l, side, n2c)
 
     merged_d = {}
     for p in d1 + d2:
         l0 = p["legs"][0]
-        key = (_canon_tn(l0), l0["from"], l0["to"], l0["depart"])
+        key = (_canon_tn(l0), _canon_st(l0, "from"), _canon_st(l0, "to"), str(l0["depart"]))
         if key not in merged_d or rank(p) < rank(merged_d[key]):
             merged_d[key] = p
-    direct = list(merged_d.values())
+    direct = _merge_near_duplicate_departures(list(merged_d.values()), n2c, rank)
     merged_t = {}
     for p in t1 + t2:
         l0, l1 = p["legs"][0], p["legs"][1]
+        # WHY: train_no 标识物理车次，同一对车次在同一中转站不可能当天开行两次，
+        # 因此换乘方案去重不比较具体发车分钟（大屏/时刻表可能差 1–2 分钟），
+        # 但必须保留发车“日期”，否则跨零点车次的相邻两个开行实例会被并成一条。
         key = (_canon_tn(l0), _canon_tn(l1),
-               p["transfer_station"], l1["from"], l0["from"],
-               l1["to"], l0["depart"])
+               p.get("transfer_telecode") or _canon_st(l0, "to"),
+               _canon_st(l0, "from"), _canon_st(l1, "to"),
+               str(l0["depart"])[:10])
         if key not in merged_t or rank(p) < rank(merged_t[key]):
             merged_t[key] = p
     transfers = []
@@ -4601,6 +4663,12 @@ def search(from_q: str, to_q: str, date: str,
         detour_limit_min = prune_cfg["detour_cap"]
 
     if eff_dom and len(transfers) > 1:
+        def _plan_used(p: dict) -> tuple[frozenset, frozenset]:
+            """方案已用车次/车次码集合：末段去重判支配时同样必须比较，否则会剪掉换了车的合法方案。"""
+            tr = frozenset(str(l.get("live_train_no") or l.get("train_no") or "") for l in p.get("legs") or [])
+            cd = frozenset(str(l.get("train") or "").upper() for l in p.get("legs") or [])
+            return tr, cd
+
         groups: dict[tuple, list] = {}
         for p in transfers:
             groups.setdefault((p["legs"][0]["from"], p["legs"][-1]["to"]), []).append(p)
@@ -4623,6 +4691,7 @@ def search(from_q: str, to_q: str, date: str,
                 p_cost, _ = _legs_cost(p["legs"])
                 p_tier = _train_tier(p["legs"], style_map=style_map)
                 p_not_running = _plan_not_running(p)
+                p_used_trains, p_used_codes = _plan_used(p)
                 if any(
                     _dominates(
                         k["legs_cnt"], k["start"], k["arr"], k["hubs"],
@@ -4630,6 +4699,8 @@ def search(from_q: str, to_q: str, date: str,
                         len(p["legs"]), p_start, p_arr, p_hubs,
                         p_same, p_buf, p_cost, p_tier,
                         k_not_running=_plan_not_running(k["plan"]), p_not_running=p_not_running,
+                        k_used_trains=k["used_trains"], k_used_codes=k["used_codes"],
+                        p_used_trains=p_used_trains, p_used_codes=p_used_codes,
                     )
                     for k in accepted
                 ):
@@ -4638,13 +4709,17 @@ def search(from_q: str, to_q: str, date: str,
                 accepted.append({
                     "plan": p, "legs_cnt": len(p["legs"]), "start": p_start, "arr": p_arr,
                     "hubs": p_hubs, "same": p_same, "buf": p_buf, "cost": p_cost, "tier": p_tier,
+                    "used_trains": p_used_trains, "used_codes": p_used_codes,
                 })
             kept_t.extend(x["plan"] for x in accepted)
         transfers = kept_t
 
     direct.sort(key=lambda x: (_plan_not_running(x), x["total_min"]))
     transfers.sort(key=lambda x: (_plan_not_running(x), x["total_min"]))
-    direct_total, transfers_total = len(direct), len(transfers) + extra_multi_unreturned
+    # WHY: 总数必须与“已去重、已后置筛选”的结果集同口径，否则前端会把引擎内部先行截断
+    # （未经去重与筛选）的命中数当成真实命中，出现“另有 N 条未返回”却按任何条件都找不到的情况。
+    # 多程引擎超出自身返回上限的部分单独记入 transfers_capped_by_engine，仅供诊断。
+    direct_total, transfers_total = len(direct), len(transfers)
     if limit > 0:
         # limit 为直达与换乘的合计上限，直达优先占用额度（此前两者各自截断会翻倍返回）；
         # 不开行方案单独留配额，避免被上限整批丢弃（见 _limit_bucket）。
@@ -4780,6 +4855,8 @@ def search(from_q: str, to_q: str, date: str,
         # 截断前的全量命中数：limit 生效时前端据此提示“另有 N 条未返回”，避免把上限误当总数
         "direct_total": direct_total,
         "transfers_total": transfers_total,
+        # 多程引擎因自身返回上限未产出的额外命中数（未经过全局去重与后置筛选），仅作诊断
+        "transfers_capped_by_engine": extra_multi_unreturned,
         "direct": direct,
         "transfers": transfers,
     }

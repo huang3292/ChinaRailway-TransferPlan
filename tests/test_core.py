@@ -2971,6 +2971,15 @@ class TestMemoryAndInteractiveTreePrune(TempDBTestCase):
         self.assertEqual(sr_lim["transfers_total"], 2)
         self.assertEqual([l["train"] for l in sr_lim["transfers"][0]["legs"]], ["G101", "G102", "G103"])
 
+    def test_totals_use_same_scope_as_returned_plans(self):
+        """总数必须与“去重+筛选后”的结果集同口径，不能把引擎内部先行截断的命中数加进去。"""
+        self._seed_multi_corridor()
+        sr = transfer.search("起点站", "终点站", "2026-11-21", min_wait=30, max_wait=120,
+                             max_legs=3, limit=5, allow_cross_station=False)
+        self.assertEqual(sr["direct_total"], len(sr["direct"]))
+        self.assertEqual(sr["transfers_total"], len(sr["transfers"]))
+        self.assertIn("transfers_capped_by_engine", sr)
+
     def test_step_and_live_tree_prune_and_result_eviction(self):
         import time
         from app import main as main_mod
@@ -4975,6 +4984,76 @@ class TestCrawlScriptsFixes(TempDBTestCase):
         self.assertIn("waitDefaultsRev:2", html)
         # 旧存储迁移时 fixedExtra=0 不能被当成假值替换成 60
         self.assertIn("Number.isFinite(+obj.fixedExtra)", html)
+
+
+class TestFifthRoundFixes(TempDBTestCase):
+    """跨引擎重复合并、权威空文案统一、解析失效保护、空范围报错、提交阶段软取消。"""
+
+    @staticmethod
+    def _plan(train, dep, frm="北京南", to="上海虹桥", ftc=None, ttc=None, prices=False):
+        leg = {"train": train, "train_no": "TN" + train, "from": frm, "to": to,
+               "from_telecode": ftc, "to_telecode": ttc,
+               "depart": dep, "arrive": "2026-11-21 12:00"}
+        if prices:
+            leg["prices"] = [{"seat": "二等座", "price": 100}]
+        return {"legs": [leg], "total_min": 60}
+
+    def test_near_duplicate_merge_uses_station_code_mapping(self):
+        # 大屏侧缺电报码、时刻表侧有码，发车差 1 分钟 → 同一趟车，只应保留一条
+        a = self._plan("G1", "2026-11-21 08:00", prices=True)
+        b = self._plan("G1", "2026-11-21 08:01", ftc="VNP", ttc="AOH")
+        merged = transfer._merge_near_duplicate_departures(
+            [a, b], {"北京南": "VNP", "上海虹桥": "AOH"}, lambda p: 0,
+        )
+        self.assertEqual(len(merged), 1)
+        # 保留 rank 更优（有票价）的那条
+        self.assertIn("prices", merged[0]["legs"][0])
+
+    def test_near_duplicate_merge_keeps_distinct_services(self):
+        plans = [
+            self._plan("G1", "2026-11-21 08:00"),
+            self._plan("G1", "2026-11-21 08:20"),   # 同车次但发车差 20 分钟：不同班次
+            self._plan("G2", "2026-11-21 08:00"),   # 不同车次
+        ]
+        merged = transfer._merge_near_duplicate_departures(plans, {}, lambda p: 0)
+        self.assertEqual(len(merged), 3)
+
+    def test_authoritative_empty_message_excludes_transient_failures(self):
+        self.assertTrue(parsers.is_authoritative_empty_message("暂无数据"))
+        self.assertTrue(parsers.is_authoritative_empty_message("未查询到相关车次"))
+        self.assertFalse(parsers.is_authoritative_empty_message("系统繁忙，请稍后重试：暂无数据"))
+        self.assertFalse(parsers.is_authoritative_empty_message("网络超时，暂无数据"))
+        self.assertFalse(parsers.is_authoritative_empty_message(""))
+
+    def test_screen_payload_all_rows_unparsable_raises_instead_of_clearing(self):
+        ctx = {"station": "VNP", "date": "2026-11-21"}
+        with self.assertRaises(ValueError):
+            parsers.parse_station_screen({"data": [{"foo": 1}, {"bar": 2}], "errorMsg": ""}, ctx)
+        # 真正的空数组仍是合法空结果（不打补丁误伤）
+        self.assertEqual(parsers.parse_station_screen({"data": [], "errorMsg": ""}, ctx), [])
+
+    def test_run_crawl_empty_scope_raises_but_offset_beyond_range_is_empty(self):
+        import crawl_all_timetables as cat
+
+        common = dict(
+            date="2026-11-21", phase="screens", scope="city", city="不存在的市",
+            refresh_stations=False, ignore_maintenance=True, report_sec=999,
+            state_path=Path(self._tmp.name) / "state.json",
+            log_path=Path(self._tmp.name) / "log.txt",
+        )
+        with mock.patch.object(cat.crawler, "set_rate"):
+            with self.assertRaises(ValueError):
+                cat.run_crawl(**common)
+            # offset 超出范围属于正常的“没有下一页”，不应报错
+            summary = cat.run_crawl(offset=1, **common)
+        self.assertEqual(summary["stations_total"], 0)
+
+    def test_frontend_submit_phase_uses_soft_cancel(self):
+        html = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("function setSoftCancelBtn", html)
+        # 提交阶段不得再用 abort（否则拿不到 job_id，服务端任务照旧跑完）
+        self.assertNotIn("setAbortBtn('s-cancel',ctrl", html)
+        self.assertNotIn("setAbortBtn(cancelBtnId,ctrl", html)
 
 
 if __name__ == "__main__":

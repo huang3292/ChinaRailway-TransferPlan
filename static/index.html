@@ -2378,6 +2378,14 @@ function setAbortBtn(btnId,ctrl,onAbort){
   b.style.display='';b.disabled=false;
   b.onclick=()=>{b.disabled=true;try{ctrl.abort();}catch(e){}if(onAbort)onAbort();};
 }
+// WHY: 提交阶段的任务 id 来自 start 接口的响应，直接 abort 请求会让前端永远拿不到 id，
+// 服务端任务照旧跑完并占满抓取配额。因此提交阶段用“软取消”：只标记停止，
+// 等响应回来立刻按 id 调 cancel（调用方已有 myGen/stopped 守卫做这件事）。
+function setSoftCancelBtn(btnId,onCancel){
+  const b=$(btnId);if(!b)return;
+  b.style.display='';b.disabled=false;
+  b.onclick=()=>{b.disabled=true;if(onCancel)onCancel();};
+}
 async function cancelActivePlanJob(silent=false){
   if(planPoll){clearInterval(planPoll);planPoll=null;}
   if(planCtrl){try{planCtrl.abort();}catch(e){}planCtrl=null;}
@@ -2751,7 +2759,7 @@ async function runTransferSearch(body,myGen){
   lastTreeStatusObj=null;
   const ctrl=searchCtrl=new AbortController();
   let stopped=false;
-  setAbortBtn('s-cancel',ctrl,()=>{stopped=true;searchGen++;});
+  setSoftCancelBtn('s-cancel',()=>{stopped=true;searchGen++;msg('s-msg','【换乘搜索】正在中断任务…',false);});
   setProg('s-prog',0,1);
   msg('s-msg','【换乘搜索】正在提交搜索任务…');
   const start=await post('/api/transfers/start',body,{signal:ctrl.signal});
@@ -4466,7 +4474,7 @@ async function submitPlanLegs(legs,label){
   await cancelActivePlanJob(true);
   if(myGen!==planGen)return;
   const ctrl=planCtrl=new AbortController();
-  setAbortBtn('s-cancel',ctrl,()=>{planGen++;setProg('s-prog',null);msg('s-msg','【票价/余票】任务已中断',false);});
+  setSoftCancelBtn('s-cancel',()=>{planGen++;setProg('s-prog',null);msg('s-msg','【票价/余票】正在中断任务…',false);});
   setProg('s-prog',0,1);
   msg('s-msg',`【票价/余票】正在提交查询 ${label}…`);
   try{
@@ -4488,7 +4496,7 @@ async function autoQuery(){
   await cancelActivePlanJob(true);
   if(myGen!==planGen)return;
   const ctrl=planCtrl=new AbortController();
-  setAbortBtn('s-cancel',ctrl,()=>{planGen++;setProg('s-prog',null);msg('s-msg','【票价/余票】任务已中断',false);});
+  setSoftCancelBtn('s-cancel',()=>{planGen++;setProg('s-prog',null);msg('s-msg','【票价/余票】正在中断任务…',false);});
   setProg('s-prog',0,1);
   msg('s-msg',`【票价/余票】正在提交第 ${page} 页查询…`);
   try{
@@ -4694,7 +4702,7 @@ async function runRouteImport(from,to,date,deep,msgElId,cancelBtnId,logElId,prog
   if(logEl){logEl.innerHTML='';logEl.className='logbox';}
   const ctrl=new AbortController();
   let aborted=false;
-  setAbortBtn(cancelBtnId,ctrl,()=>{aborted=true;});
+  setSoftCancelBtn(cancelBtnId,()=>{aborted=true;setProg(progElId,null);msg(msgElId,'【一键导入】正在中断任务…',false);});
   setProg(progElId,0,1);
   msg(msgElId,'【一键导入】正在提交导入任务…');
   let r;

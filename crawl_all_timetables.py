@@ -37,7 +37,7 @@ ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from app import crawl_scope, db
+from app import crawl_scope, db, parsers
 from app.crawler import CrawlCancelled, crawler, station_timetable_context
 
 DEFAULT_STATE = ROOT / "data" / "crawl_all_timetables_state.json"
@@ -62,7 +62,9 @@ def normalize_date(s: str | None) -> str:
 
 
 def ts() -> str:
-    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    """日志时间戳统一用北京时间：维护时段判定、日期推进都按 UTC+8，
+    若日志用本机时区，排障时无法与“某某时段被限速/休眠”对齐。"""
+    return db.cn_now().strftime("%Y-%m-%d %H:%M:%S")
 
 
 def fmt_sec(sec: float) -> str:
@@ -381,13 +383,21 @@ def run_crawl(
         if max_stations is not None and len(target_stations) > max_stations:
             raise ValueError(f"所选范围共 {len(target_stations)} 站，超过单任务 {max_stations} 站上限，请缩小范围")
         summary["stations_total"] = len(target_stations)
-        if not target_stations:
-            logger.info("未匹配到任何目标车站，结束。")
-            return summary
-
         scope_label = "全国全量" if scope == "nationwide" and not stations else (
             f"{province or ''}{city or ''} {station_mode}" + (f" 查询={stations}" if stations else "")
         )
+        if not target_stations:
+            # WHY: 空范围不能静默当成功——网页任务会显示“已完成 0 站”、CLI 退出码 0，
+            # 用户以为抓取成功却什么都没抓到（常见于省份/城市写错或选站档与关键词不匹配）。
+            # offset 超出范围属于正常的“没有下一页”，仍按空结果返回。
+            if offset > 0:
+                logger.info("偏移量已超出目标车站范围，无可抓取车站，结束。")
+                return summary
+            raise ValueError(
+                f"所选范围没有匹配到任何车站（范围：{scope_label}"
+                f"{'，关键词：' + stations if stations else ''}），"
+                "请检查省份/城市/关键词，或先同步站名表（--phase stations）"
+            )
         logger.info(f"目标车站数：{len(target_stations)}（范围：{scope_label}）")
 
         # 2. 车站大屏（全部经由车次）
@@ -517,7 +527,9 @@ def run_crawl(
                             raise
                         except Exception as e:
                             err_txt = str(e)
-                            if any(k in err_txt for k in ("无数据", "暂无", "不存在")):
+                            # 只有权威空结果（当日确无停站）才计入已完成；限流/维护/超时即便文案带
+                            # “暂无/无数据”也必须算失败可重试，否则该车次永久不再重扫。
+                            if parsers.is_authoritative_empty_message(err_txt):
                                 done_set.add(tn)
                                 fail_set.discard(tn)
                                 summary["timetables_crawled"] += 1
@@ -593,29 +605,34 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    summary = run_crawl(
-        date=args.date,
-        phase=args.phase,
-        stations=args.stations,
-        scope=args.scope,
-        province=args.province,
-        city=args.city,
-        station_mode=args.station_mode,
-        telecodes=args.telecode,
-        state_path=Path(args.state) if args.state else None,
-        offset=args.offset,
-        limit=args.limit,
-        refresh_stations=not args.skip_stations_sync,
-        rate_mode=args.rate,
-        interval=args.interval,
-        force=args.force,
-        retry_errors=args.retry_errors,
-        skip_db_screens=args.skip_db_screens,
-        all_db_trains=args.all_db_trains,
-        ignore_maintenance=args.ignore_maintenance,
-        report_sec=args.report_sec,
-        reset_state=args.reset_state,
-    )
+    try:
+        summary = run_crawl(
+            date=args.date,
+            phase=args.phase,
+            stations=args.stations,
+            scope=args.scope,
+            province=args.province,
+            city=args.city,
+            station_mode=args.station_mode,
+            telecodes=args.telecode,
+            state_path=Path(args.state) if args.state else None,
+            offset=args.offset,
+            limit=args.limit,
+            refresh_stations=not args.skip_stations_sync,
+            rate_mode=args.rate,
+            interval=args.interval,
+            force=args.force,
+            retry_errors=args.retry_errors,
+            skip_db_screens=args.skip_db_screens,
+            all_db_trains=args.all_db_trains,
+            ignore_maintenance=args.ignore_maintenance,
+            report_sec=args.report_sec,
+            reset_state=args.reset_state,
+        )
+    except ValueError as e:
+        # 范围为空/超上限等参数问题：明确报错并给非零退出码，不要装成“抓取完成”
+        print(f"[错误] {e}")
+        return 2
     return 130 if summary.get("interrupted") else 0
 
 

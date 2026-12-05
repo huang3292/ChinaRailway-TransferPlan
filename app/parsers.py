@@ -412,6 +412,21 @@ _SCREEN_TRANSIENT_MARKERS = (
 )
 
 
+def is_authoritative_empty_message(msg) -> bool:
+    """错误文案能否被视为权威“确实没有数据”。
+
+    WHY: 各处（大屏、时刻表）都靠文案判断“这趟车/这个站当天没有数据”，
+    若只匹配“暂无/无数据”，限流与维护响应（“系统繁忙，请稍后重试：暂无数据”）
+    会被当成权威空结果，导致该站/该车次被永久标记为已完成而不再重试。
+    """
+    text = str(msg or "").strip()
+    if not text or len(text) > 60:
+        return False
+    if any(k in text for k in _SCREEN_TRANSIENT_MARKERS):
+        return False
+    return any(k in text for k in _SCREEN_NO_DATA_MARKERS)
+
+
 def station_screen_empty_is_authoritative(payload: dict) -> bool:
     """判断非数组响应的车站大屏是否为权威“该站该日无车”。
 
@@ -420,12 +435,7 @@ def station_screen_empty_is_authoritative(payload: dict) -> bool:
     """
     if not isinstance(payload, dict):
         return False
-    msg = str(payload.get("errorMsg") or payload.get("messages") or "").strip()
-    if not msg or len(msg) > 60:
-        return False
-    if any(k in msg for k in _SCREEN_TRANSIENT_MARKERS):
-        return False
-    return any(k in msg for k in _SCREEN_NO_DATA_MARKERS)
+    return is_authoritative_empty_message(payload.get("errorMsg") or payload.get("messages"))
 
 
 def parse_station_screen(payload: dict, ctx: dict) -> list[dict]:
@@ -472,6 +482,14 @@ def parse_station_screen(payload: dict, ctx: dict) -> list[dict]:
             "running_time": t.get("running_time"),
             "distance": int(t["distance"]) if str(t.get("distance", "")).isdigit() else None,
         })
+    if data and not out:
+        # WHY: 有数据但一条都解析不出来，几乎只能是接口字段结构变化；此时必须按失败处理。
+        # 若照常返回空列表，importer 会把“该站当日全部车次”删掉并标记为空站，
+        # 相当于用一次解析失败把整站数据清空（旧数据无法恢复）。
+        raise ValueError(
+            f"车站大屏返回 {len(data)} 条但均缺少 station_train_code，疑似字段结构变化；"
+            "本次按失败处理以保留已有数据"
+        )
     return out
 
 
