@@ -5707,5 +5707,414 @@ class TestSchemaV2AndPipelineFixes(TempDBTestCase):
             self.assertEqual(pk[tc][0], "ok", f"{tc} 属同城正常站，不应被判离群")
 
 
+class TestRenumberingAndLegacyCompat(TempDBTestCase):
+    """第九轮：车次改号（D↔T/K）兼容、改号映射学习、实验性地理开关、旧库完全向后兼容。"""
+
+    # ---------------- 造数辅助 ----------------
+
+    def _station(self, tc: str, name: str, city: str | None = None):
+        with db.tx() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO stations(telecode,name,city,pinyin,short) VALUES(?,?,?,?,?)",
+                (tc, name, city or name, tc.lower(), tc.lower()))
+
+    def _screen(self, rows, date: str = "2026-11-21"):
+        """rows: (站电报码, 站名, 车次号, train_no, 站序, 到, 发, 始发站名, 始发电报码, 终到站名, 终到电报码)"""
+        with db.tx() as conn:
+            conn.executemany(
+                """INSERT INTO station_trains(station_telecode,station_name,query_date,
+                     station_train_code,train_no,station_train_date,start_train_date,station_no,
+                     arrive_time,start_time,start_station_name,start_station_telecode,
+                     end_station_name,end_station_telecode)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                [(tc, nm, date, code, tn, date, date, no, arr, dep, ssn, sst, esn, est)
+                 for (tc, nm, code, tn, no, arr, dep, ssn, sst, esn, est) in rows])
+        transfer.invalidate_cache()
+
+    def _stops(self, rows):
+        """rows: (train_no, 车次号, 站序, 站名, 电报码, 到, 发)"""
+        with db.tx() as conn:
+            conn.executemany(
+                """INSERT INTO train_stops(train_no,station_train_code,train_date,station_no,
+                     station_name,telecode,arrive_time,start_time,enabled)
+                   VALUES(?,?,'2026-11-21',?,?,?,?,?,1)""",
+                rows)
+        transfer.invalidate_cache()
+
+    # ---------------- 车次头桥接 ----------------
+
+    def test_bridge_covers_emu_renumbering_without_touching_filters(self):
+        from app import parsers
+
+        self.assertEqual(parsers.bridge_family("D1234"), "D")
+        self.assertEqual(parsers.bridge_family("T1234", is_emu=True), "TN")
+        self.assertTrue(parsers.bridge_compatible("D1234", True, "T1234", True))
+        self.assertTrue(parsers.bridge_compatible("D1234", True, "K1234", False))
+        self.assertFalse(parsers.bridge_compatible("T1234", False, "K1234", False),
+                         "T 与 K 之间没有改号通道，不能互相顶替")
+        self.assertFalse(parsers.bridge_compatible("G1", True, "D1", True))
+        # 桥接只给出“候选”写法，不构成判重证据（判重见 test_repeat_train_prunes_*）
+        self.assertIn("T1234", parsers.code_bridge_variants("D1234"))
+        self.assertTrue(parsers.code_bridge_variants("D1234") & parsers.code_bridge_variants("T1234"))
+        # ZNV/ZTK 是确定性 1:1 改写，判重可直接用；D↔T 不在其中，必须靠映射表
+        self.assertIn("N1234", transfer._train_codes("T1234"))
+        self.assertNotIn("T1234", transfer._train_codes("D1234", is_emu=True))
+        # 但用户的车次头筛选不能被桥接污染：筛 D 不得带出 T/K 车次
+        self.assertFalse(transfer._match_prefix("T1234", ["D"]))
+        self.assertTrue(transfer._match_prefix("D1234", ["D"]))
+
+    def test_ticket_resolution_uses_schedule_to_confirm_bridged_code(self):
+        """动车组改号：数字段相同但字母头变了，只有发到时刻吻合才认。"""
+        aux = {"by_exact": {}, "by_digits": {}, "by_sched": {}}
+        new_rec = ("99000T123400", "T1234", "01", "05", "10:00", "12:00", "{}", 1, "", "", "", "")
+        aux["by_digits"][("1234", "XMS", "SHH", "2026-11-21")] = [new_rec]
+        aux["by_sched"][("XMS", "SHH", "2026-11-21", "10:00", "12:00")] = [new_rec]
+        style_map = {}
+
+        # 时刻吻合 -> 认作同一趟改号车
+        self.assertEqual(
+            transfer._resolve_live_ticket("27000D123400", "D1234", "XMS", "SHH", "2026-11-21",
+                                          "10:00", "12:00", aux, style_map=style_map),
+            new_rec)
+        # 时刻对不上 -> 不能凭数字段硬套（否则会把别人的余票挂到本方案上）
+        self.assertIsNone(
+            transfer._resolve_live_ticket("27000D123400", "D1234", "XMS", "SHH", "2026-11-21",
+                                          "08:00", "10:00", aux, style_map=style_map))
+        # G 与 D 之间没有改号证据，同样不能套
+        self.assertIsNone(
+            transfer._resolve_live_ticket("27000G123400", "G1234", "XMS", "SHH", "2026-11-21",
+                                          "10:00", "12:00", aux, style_map=style_map))
+
+    def test_alias_resolves_identity_even_when_digits_change(self):
+        rec = ("66000K889900", "K8899", "01", "05", "10:00", "12:00", "{}", 1, "", "", "", "")
+        db.save_train_alias("27000D123400", "D1234", "66000K889900", "K8899")
+        transfer.invalidate_cache()
+        aux = {"by_exact": {("66000K889900", "XMS", "SHH", "2026-11-21"): rec},
+               "by_digits": {}, "by_sched": {}}
+        # 数字段完全不同（1234 vs 8899），只有映射表能连上
+        self.assertEqual(
+            transfer._resolve_live_ticket("27000D123400", "D1234", "XMS", "SHH", "2026-11-21",
+                                          "10:00", "12:00", aux, style_map={}),
+            rec)
+        # 一对多视为不确定：不参与自动关联
+        db.save_train_alias("27000D123400", "D1234", "77000T555500", "T5555")
+        transfer.invalidate_cache()
+        self.assertEqual(db.train_alias_map()["train_no"].get("27000D123400"), None)
+        self.assertIsNone(
+            transfer._resolve_live_ticket("27000D123400", "D1234", "XMS", "SHH", "2026-11-21",
+                                          "10:00", "12:00", aux, style_map={}))
+
+    def test_repeat_train_prunes_same_physical_train_under_two_codes(self):
+        for tc, nm in (("A1", "甲站"), ("B1", "乙站"), ("C1", "丙站")):
+            self._station(tc, nm, "甲市" if tc != "C1" else "丙市")
+        # 同一物理车次：甲→乙 的批次记作 D1234，乙→丙 的批次记作 T1234（不同 train_no）
+        self._screen([
+            ("A1", "甲站", "D1234", "27000D123400", 1, "----", "08:00", "甲站", "A1", "丙站", "C1"),
+            ("B1", "乙站", "D1234", "27000D123400", 2, "10:00", "10:10", "甲站", "A1", "丙站", "C1"),
+            ("B1", "乙站", "T1234", "99000T123400", 2, "10:00", "10:10", "甲站", "A1", "丙站", "C1"),
+            ("C1", "丙站", "T1234", "99000T123400", 3, "12:00", "----", "甲站", "A1", "丙站", "C1"),
+        ])
+        kw = dict(min_wait=5, max_wait=600, max_legs=2, allow_cross_station=False, limit=0)
+        # 只有字母不同、train_no 不同：判重属于“会删方案”的剪枝，无映射证据时宁可漏剪不误剪
+        before = transfer.search("甲站", "丙站", "2026-11-21", **kw)
+        self.assertEqual(before["prune_stats"]["repeat_train"], 0,
+                         "未确认映射前不得凭车次头相似度剪枝（D1234 与 T1234 可能是两趟真车）")
+
+        # 物理证据（同区间、同到发时刻、不同 train_no）由 learn/人工确认后，判重立即生效
+        db.save_train_alias("27000D123400", "D1234", "99000T123400", "T1234")
+        transfer.invalidate_cache()
+        res = transfer.search("甲站", "丙站", "2026-11-21", **kw)
+        self.assertGreaterEqual(res["prune_stats"]["repeat_train"], 1,
+                                "D1234 与 T1234 已确认是同一趟车，必须按同车判重剪掉")
+        for tr in res["transfers"]:
+            codes = [lg.get("train") or "" for lg in tr["legs"]]
+            self.assertNotEqual(sorted(codes), ["D1234", "T1234"], "同一趟车不能坐两次")
+        # 直达仍应在（甲→丙 两段拼不起来，但同一 train_no 的完整停站并不存在，故只校验未被过度剪枝）
+        self.assertEqual([p for p in res["transfers"] if len(p["legs"]) == 1], [])
+
+    def test_multi_leg_counts_confirmed_alias_as_same_train(self):
+        """多程引擎必须与大屏引擎同口径：改号映射确认的两段不能拼成“同一趟车坐两次”。"""
+        for tc, nm, city in (("A1", "甲站", "甲市"), ("B1", "乙站", "乙市"),
+                             ("C1", "丙站", "丙市"), ("D1", "丁站", "丁市")):
+            self._station(tc, nm, city)
+        # X：甲→乙（旧号 D1234）；G2：乙→丙；Y：丙→丁（新号 T1234，映射后与 X 同为一趟车）
+        self._stops([
+            ("27000D123400", "D1234", 1, "甲站", "A1", "----", "08:00"),
+            ("27000D123400", "D1234", 2, "乙站", "B1", "10:00", "10:10"),
+            ("31000G200000", "G2", 1, "乙站", "B1", "----", "10:40"),
+            ("31000G200000", "G2", 2, "丙站", "C1", "11:20", "11:30"),
+            ("99000T123400", "T1234", 1, "丙站", "C1", "----", "12:00"),
+            ("99000T123400", "T1234", 2, "丁站", "D1", "14:00", "----"),
+        ])
+        kw = dict(min_wait=30, max_wait=180, max_legs=3, expand_city=False,
+                  allow_cross_station=False, limit=0)
+        before = transfer.search("甲站", "丁站", "2026-11-21", **kw)
+        pairs = [[lg.get("train") for lg in tr["legs"]] for tr in before["transfers"]
+                 if len(tr["legs"]) == 3]
+        self.assertIn(["D1234", "G2", "T1234"], pairs,
+                      "无映射时两段是不同车次号，三程方案应被枚举出来（否则本用例失去意义）")
+        self.assertEqual(before["prune_stats"]["repeat_train"], 0,
+                         "未确认映射前不得凭字母族猜测剪枝")
+
+        db.save_train_alias("27000D123400", "D1234", "99000T123400", "T1234")
+        transfer.invalidate_cache()
+        after = transfer.search("甲站", "丁站", "2026-11-21", **kw)
+        self.assertGreaterEqual(after["prune_stats"]["repeat_train"], 1,
+                                "已确认映射必须让多程判重生效")
+        for tr in after["transfers"]:
+            codes = [lg.get("train") or "" for lg in tr["legs"]]
+            self.assertNotIn(["D1234", "G2", "T1234"], [codes], "同一趟车不能坐两次")
+
+    def test_two_leg_counts_confirmed_alias_as_same_train(self):
+        """两程引擎同口径：映射确认的“接力”其实是同一趟车，不能当作换乘方案返回。"""
+        for tc, nm, city in (("A1", "甲站", "甲市"), ("B1", "乙站", "乙市"), ("D1", "丁站", "丁市")):
+            self._station(tc, nm, city)
+        self._stops([
+            ("27000D123400", "D1234", 1, "甲站", "A1", "----", "08:00"),
+            ("27000D123400", "D1234", 2, "乙站", "B1", "10:00", "10:10"),
+            ("99000T123400", "T1234", 1, "乙站", "B1", "----", "10:40"),
+            ("99000T123400", "T1234", 2, "丁站", "D1", "14:00", "----"),
+        ])
+        kw = dict(min_wait=30, max_wait=180, max_legs=2, expand_city=False,
+                  allow_cross_station=False, limit=0)
+        before = transfer.search("甲站", "丁站", "2026-11-21", **kw)
+        self.assertTrue([p for p in before["transfers"] if len(p["legs"]) == 2],
+                        "未确认映射前这是两个不同车次号，两程方案应成立")
+        self.assertEqual(before["prune_stats"]["repeat_train"], 0)
+
+        db.save_train_alias("27000D123400", "D1234", "99000T123400", "T1234")
+        transfer.invalidate_cache()
+        after = transfer.search("甲站", "丁站", "2026-11-21", **kw)
+        self.assertGreaterEqual(after["prune_stats"]["repeat_train"], 1)
+        self.assertFalse([p for p in after["transfers"] if len(p["legs"]) == 2],
+                         "映射确认后同一趟车不得作为两程方案出现")
+
+    def test_screen_completion_uses_bridged_route_with_time_guard(self):
+        self._station("A1", "甲站")
+        self._station("B1", "乙站")
+        self._station("C1", "丙站")
+        # 时刻表：train_no Z，车次号 D1234，甲 08:00 → 乙 10:00/10:10 → 丙 12:00
+        self._stops([
+            ("99000Z000100", "D1234", 1, "甲站", "A1", "----", "08:00"),
+            ("99000Z000100", "D1234", 2, "乙站", "B1", "10:00", "10:10"),
+            ("99000Z000100", "D1234", 3, "丙站", "C1", "12:00", "----"),
+        ])
+        # 大屏只拍到乙站，且车次号已改成 T1234 —— 族内回退应补全甲/丙
+        self._screen([
+            ("B1", "乙站", "T1234", "77000T123400", 2, "10:00", "10:10", "甲站", "A1", "丙站", "C1"),
+        ])
+        scr = transfer._load_screen()
+        tts = transfer._load_trains()
+        transfer._complete_screen_from_tt(scr, tts)
+        obs = next(iter(scr.values()))["obs"]
+        self.assertIn("A1", obs, "改号后仍应按同区间族补全始发站")
+        self.assertIn("C1", obs)
+        self.assertTrue(obs["A1"].get("bridged"))
+
+        # 时刻对不上 -> 不得贴别人的停站表（防“同区间同族不同车”被认成一趟）
+        with db.tx() as conn:
+            conn.execute("DELETE FROM station_trains")
+            conn.execute("DELETE FROM train_stops")
+        self._stops([
+            ("99000Z000100", "D1234", 1, "甲站", "A1", "----", "08:00"),
+            ("99000Z000100", "D1234", 2, "乙站", "B1", "10:00", "10:10"),
+            ("99000Z000100", "D1234", 3, "丙站", "C1", "12:00", "----"),
+        ])
+        self._screen([
+            ("B1", "乙站", "T1234", "77000T123400", 2, "11:30", "11:40", "甲站", "A1", "丙站", "C1"),
+        ])
+        scr2 = transfer._load_screen()
+        tts2 = transfer._load_trains()
+        transfer._complete_screen_from_tt(scr2, tts2)
+        self.assertEqual(set(next(iter(scr2.values()))["obs"]), {"B1"},
+                         "时刻不吻合时宁可缺停站，也不能贴错")
+
+    # ---------------- 改号映射学习 ----------------
+
+    def test_learn_requires_unique_physical_evidence(self):
+        from app import train_alias
+
+        self._station("B1", "乙站")
+        self._screen([
+            ("B1", "乙站", "D1234", "27000D123400", 2, "10:00", "10:10", "甲站", "A1", "丙站", "C1"),
+        ])
+        self._stops([
+            ("99000T123400", "T1234", 1, "甲站", "A1", "----", "08:00"),
+            ("99000T123400", "T1234", 2, "乙站", "B1", "10:00", "10:10"),
+            ("99000T123400", "T1234", 3, "丙站", "C1", "12:00", "----"),
+        ])
+        dry = train_alias.learn(dry_run=True)
+        self.assertEqual(dry["proposal_count"], 1)
+        self.assertEqual(dry["saved"], 0, "dry-run 不得落库")
+        self.assertEqual(dry["proposals"][0]["old_code"], "D1234")
+        self.assertEqual(dry["proposals"][0]["new_code"], "T1234")
+
+        applied = train_alias.learn(dry_run=False)
+        self.assertEqual(applied["saved"], 1)
+        mp = db.train_alias_map()
+        self.assertEqual(mp["train_no"].get("27000D123400"), "99000T123400")
+        self.assertEqual(mp["code"]["D1234"], "T1234")
+
+        # 同站同刻再来一趟同区间车 -> 双向都不唯一，必须拒绝（否则会串车）
+        db.delete_train_alias(db.list_train_aliases()[0]["id"])
+        self._stops([
+            ("88000K555500", "K5555", 1, "甲站", "A1", "----", "08:00"),
+            ("88000K555500", "K5555", 2, "乙站", "B1", "10:00", "10:10"),
+            ("88000K555500", "K5555", 3, "丙站", "C1", "12:00", "----"),
+        ])
+        amb = train_alias.learn(dry_run=True)
+        self.assertEqual(amb["proposal_count"], 0, "一对多不得自动写入")
+        self.assertGreaterEqual(amb["ambiguous"], 1)
+
+    # ---------------- 实验性地理开关 ----------------
+
+    def test_geo_is_experimental_and_gated_off_by_default(self):
+        from app import main as main_mod
+        import inspect
+        import os as _os
+
+        self.assertFalse(db.geo_experimental(), "地理判定默认必须关闭")
+        self.assertFalse(main_mod.get_config()["geo_experimental"])
+
+        captured = {}
+        real_sig = inspect.signature(transfer.search)
+
+        def fake_search(*a, **k):
+            captured["bound"] = real_sig.bind(*a, **k).arguments
+            return {"transfers": [], "direct": []}
+
+        with mock.patch.object(transfer, "search", fake_search):
+            res = main_mod.transfers("甲站", "丙站", "2026-11-21", allow_cross_station=True,
+                                     cross_radius_km=20.0, transit_discount_on=True,
+                                     fallback_ungeocoded=True)
+        self.assertFalse(res["geo_experimental"])
+        self.assertIs(captured["bound"]["allow_cross_station"], False)
+        self.assertEqual(captured["bound"]["cross_radius_km"], 0.0)
+        self.assertIs(captured["bound"]["transit_discount_on"], False)
+        self.assertIs(captured["bound"]["fallback_ungeocoded"], False)
+
+        # 显式开启后才按请求放行
+        main_mod.set_config(main_mod.ConfigBody(geo_experimental=True))
+        self.assertTrue(db.geo_experimental())
+        with mock.patch.object(transfer, "search", fake_search):
+            main_mod.transfers("甲站", "丙站", "2026-11-21", allow_cross_station=True,
+                               cross_radius_km=20.0)
+        self.assertIs(captured["bound"]["allow_cross_station"], True)
+        self.assertEqual(captured["bound"]["cross_radius_km"], 20.0)
+
+        # 环境变量优先级高于库内设置（便于 CI / 调试）
+        main_mod.set_config(main_mod.ConfigBody(geo_experimental=True))
+        with mock.patch.dict(_os.environ, {"GEO_EXPERIMENTAL": "0"}):
+            self.assertFalse(db.geo_experimental())
+        with mock.patch.dict(_os.environ, {"GEO_EXPERIMENTAL": "1"}):
+            self.assertTrue(db.geo_experimental())
+
+    # ---------------- 旧库完全向后兼容 ----------------
+
+    @staticmethod
+    def _v0_ddl(table: str, extra_col: str = "") -> str:
+        """把终版 DDL 还原成 v0 形态：唯一键列可空无默认、无 fetched_at、多一个第三方列。"""
+        ddl = db._table_ddl(table)
+        out = []
+        for ln in ddl.split("\n"):
+            s = ln.strip()
+            if s == "fetched_at TEXT NOT NULL DEFAULT '',":
+                continue
+            for col in ("train_date", "from_telecode", "to_telecode", "from_station_no",
+                        "to_station_no", "station_train_date"):
+                if s == f"{col} TEXT NOT NULL DEFAULT '',":
+                    ln = ln.replace(f"{col} TEXT NOT NULL DEFAULT '',", f"{col} TEXT,")
+                    break
+            out.append(ln)
+        ddl = "\n".join(out)
+        if extra_col:
+            ddl = ddl.replace("  UNIQUE(", f"  {extra_col} TEXT,\n  UNIQUE(", 1)
+        return ddl.replace(f"CREATE TABLE IF NOT EXISTS {table}", f"CREATE TABLE {table}", 1)
+
+    def test_v0_database_converges_to_final_schema_without_data_loss(self):
+        # 1) 造出 v0 形态（唯一键列可空、无 fetched_at、带一个第三方列）
+        for table, extra in (("tickets", "legacy_note"), ("prices", ""),
+                             ("train_stops", ""), ("station_trains", "")):
+            with db._write_lock, db.tx() as conn:
+                conn.execute(f"DROP TABLE {table}")
+                conn.execute(self._v0_ddl(table, extra))
+        with db._write_lock, db.tx() as conn:
+            conn.execute("PRAGMA user_version=0")   # 未记录版本的旧库
+
+            conn.execute(
+                """INSERT INTO raw_payloads(api_type,params,source,fetched_at,payload)
+                   VALUES('left_ticket','{}','test','2026-11-20T09:00:00','{}')""")
+            raw_id = conn.execute("SELECT id FROM raw_payloads").fetchone()[0]
+            # 同一逻辑键的重复行（旧库 NULL 电报码让 UNIQUE 失效）
+            conn.executemany(
+                """INSERT INTO tickets(train_no,station_train_code,train_date,from_telecode,
+                       to_telecode,from_station_no,to_station_no,start_time,arrive_time,seats,raw_id,
+                       legacy_note)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                [("T1", "G1", "2026-11-21", None, None, "01", "05", "08:00", "12:00", '{"ze":"1"}', raw_id, "来自旧库"),
+                 ("T1", "G1", "2026-11-21", None, None, "01", "05", "09:00", "13:00", '{"ze":"9"}', raw_id, "来自旧库")])
+            conn.execute(
+                """INSERT INTO prices(train_no,station_train_code,train_date,from_station_no,
+                       to_station_no,seat_type,seat_name,price,raw_id)
+                   VALUES('T1','G1','2026-11-21','01','05','ze','二等座',100.0,?)""", (raw_id,))
+            # 时刻表：station_no 非空（v0 就是 NOT NULL），日期列则是可空且真为 NULL
+            conn.executemany(
+                """INSERT INTO train_stops(train_no,station_train_code,train_date,station_no,
+                       station_name,telecode,arrive_time,start_time,enabled,raw_id)
+                   VALUES(?,?,?,?,?,?,?,?,1,?)""",
+                [("T1", "G1", None, 1, "甲站", "A1", "----", "08:00", raw_id),
+                 ("T1", "G1", None, 2, "丙站", "C1", "12:00", "----", raw_id)])
+            # 大屏：station_train_date 为 NULL（v0 允许），coverage 尚未回填
+            conn.execute(
+                """INSERT INTO station_trains(station_telecode,station_name,query_date,
+                       station_train_code,train_no,station_train_date,station_no,
+                       arrive_time,start_time,raw_id)
+                   VALUES('A1','甲站','2026-11-21','G1','T1',NULL,1,'----','08:00',?)""", (raw_id,))
+            conn.execute(
+                """INSERT INTO stations(telecode,name,city,pinyin,short,lat,lon,coord_status)
+                   VALUES('A1','甲站','甲市','a','a',30.0,120.0,'missing')""")
+
+        self.assertTrue(db._needs_rebuild(db.get_conn(), "tickets", db._UNIQUE_KEYS["tickets"]),
+                        "fixture 必须真的处于“需要重建”的旧形态，否则本用例形同虚设")
+
+        db.init_db()
+
+        # 2) 结构已收敛到终版
+        self.assertEqual(db.rows("PRAGMA user_version")[0]["user_version"], db.SCHEMA_VERSION)
+        for table, keys in db._UNIQUE_KEYS.items():
+            self.assertFalse(db._needs_rebuild(db.get_conn(), table, keys),
+                             f"{table} 必须收敛到终版结构")
+        # 3) 数据不丢：同键重复合并成一条，第三方列原样保留
+        tk = db.rows("SELECT train_date,from_telecode,to_telecode,start_time,legacy_note,fetched_at FROM tickets")
+        self.assertEqual(len(tk), 1)
+        self.assertEqual(tk[0]["train_date"], "2026-11-21")
+        self.assertEqual(tk[0]["from_telecode"], "")
+        self.assertEqual(tk[0]["start_time"], "09:00", "合并保留最新一版")
+        self.assertEqual(tk[0]["legacy_note"], "来自旧库", "终版没有的列不能被重建丢掉")
+        self.assertEqual(tk[0]["fetched_at"], "2026-11-20T09:00:00", "抓取时刻应从留档回填")
+        self.assertEqual(len(db.rows("SELECT * FROM prices")), 1)
+        self.assertEqual([r["train_date"] for r in db.rows("SELECT train_date FROM train_stops")],
+                         ["", ""], "train_stops.train_date 的 NULL 必须归一为空串")
+        self.assertEqual([r["station_train_date"] for r in db.rows("SELECT station_train_date FROM station_trains")],
+                         [""])
+        # 4) 版本闸门内的存量修复同样生效
+        self.assertEqual(db.rows("SELECT coord_status FROM stations WHERE telecode='A1'")[0]["coord_status"], "ok")
+        cov = db.rows("SELECT station_telecode,status FROM station_screen_coverage")
+        self.assertEqual([(c["station_telecode"], c["status"]) for c in cov], [("A1", "ok")])
+        # 5) 收敛后照常读写：自增序号、约束、业务查询都正常
+        with db.tx() as conn:
+            conn.execute(
+                """INSERT INTO tickets(train_no,station_train_code,train_date,from_telecode,
+                       to_telecode,from_station_no,to_station_no) VALUES('T2','G2','2026-11-21','A1','C1','01','02')""")
+        self.assertEqual(db.rows("SELECT COUNT(*) c FROM tickets")[0]["c"], 2)
+        with self.assertRaises(sqlite3.IntegrityError):
+            with db.tx() as conn:
+                conn.execute(
+                    """INSERT INTO tickets(train_no,station_train_code,train_date,from_telecode,
+                           to_telecode,from_station_no,to_station_no) VALUES('T2','G2','2026-11-21','A1','C1','01','02')""")
+        self.assertIn("A1", {s["telecode"] for s in db.resolve_stations("甲站")})
+        self.assertEqual(transfer._price_map("2026-11-21")[("T1", "01", "05")]["items"][0]["price"], 100.0)
+
+
 if __name__ == "__main__":
     unittest.main()

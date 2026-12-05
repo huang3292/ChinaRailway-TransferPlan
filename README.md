@@ -142,8 +142,28 @@ OSM Overpass / Wikidata ──geo/crawl_geo_coords──▶ stations 经纬度 +
 | `prices` | **票价**：某车次某区间某席别价格 | `(train_no, train_date, from_station_no, to_station_no, seat_type)` | `leftTicket/queryTicketPrice` |
 | `transfer_groups` / `transfer_group_members` | **自定义换乘组**：用户手动维护的多站换乘组（上限 30 站，`full_mesh` 最小 `>=5m` / `hub_star` 放射） | `name` / `(group_id, telecode)` | UI / API |
 | `transfer_pair_overrides` | **站对强控规则**：任意两站强制连通（`allow`，可设 `custom_extra_min>=0`）或禁止换乘（`block`） | `(a_telecode, b_telecode)`（有序去重） | UI / API |
+| `train_code_aliases` | **车次改号映射**：同一物理车次的新旧 `train_no` / `station_train_code` 对应关系（`source=manual/auto`、`confidence`） | `(old_train_no, old_code, new_train_no, new_code)` | `learn_train_aliases.py` / UI / API |
 | `raw_payloads` | 原始返回留档（api_type/params/source/fetched_at/payload + http_status/response_headers/error） | 自增 id | 所有；非 JSON 与最终 HTTP/网络失败以 `http_error` 留档 |
-| `settings` | 键值设置（如限速模式、`transit_city_overrides` 等） | `key` | — |
+| `settings` | 键值设置（如限速模式、`geo_experimental`、`transit_city_overrides` 等） | `key` | — |
+
+### 3.0 schema 版本与向后兼容（`SCHEMA_VERSION = 3`）
+
+`init_db()` 是**幂等升级**，老库直接覆盖代码即可启动，不需要删库重建：
+
+- 版本号写在 `PRAGMA user_version`；迁移只按“缺什么补什么”执行，可重复运行。
+- **结构向终版收敛**：`CREATE TABLE IF NOT EXISTS` 给已存在的老表补不了 `UNIQUE`，也改不了列的可空性/默认值。
+  因此对 `station_trains / train_stops / tickets / prices / transfer_pair_overrides / train_code_aliases`
+  逐表比对终版 DDL（唯一键 + 列类型/notnull/默认值），**只在不一致时**按终版重建：
+  `CREATE __mig_x` → `INSERT OR REPLACE ... ORDER BY rowid`（同键保留最新一版）→ `DROP` → `RENAME` → 补回索引。
+- **重建不丢数据**：唯一键列上的 `NULL` 归一为空串（否则 SQLite 认为 NULL 互不相等，`ON CONFLICT` 永久失效、
+  重复行无限累积）；老库里终版没有的列（第三方分叉加的）原样搬进新表；`id` 保留；索引全部补回。
+- **可重入回填**：加列与写 `settings.pending_backfill_*` 标记在同一事务，回填成功才清标记；
+  回填按 200 条一批，避免一次拉起数千条 `raw_payloads.payload`。
+- **存量数据修复**（`prev_ver < 2`）：`coord_status` 从 `missing` 提升为 `ok`（有坐标却被索引整体忽略）、
+  `station_screen_coverage` 幂等回填（`station_train_date` 为空时退到 `query_date`）、
+  `tickets/prices.fetched_at` 按 `raw_id` 从留档回填。
+- 逐版本验证见 `tests/test_core.py::TestRenumberingAndLegacyCompat.test_v0_database_converges_to_final_schema_without_data_loss`
+  （构造 v0 形态：键列可空、无 `fetched_at`、多一个第三方列，升级后校验结构收敛、行不丢、约束真的生效）。
 
 ### 3.1 数据更新逻辑速查
 
@@ -178,9 +198,49 @@ OSM Overpass / Wikidata ──geo/crawl_geo_coords──▶ stations 经纬度 +
 - **`train_no`**：12306 内部哈希编号，如 `58000G12740B`、`5n0000Z1260J`。
   **同一车次在不同日期/不同接口里 `train_no` 可能不同**；跨表关联、查票价/时刻表都用 `train_no`，
   展示用 `station_train_code`。前端 `legKey()` 用 `train_no` 拼键。
+  **车次改号后同一趟车会同时存在两套 `train_no` + 两套车次号**，精确匹配失败时按
+  「映射表 → 同族数字段 → 物理发到时刻」降级关联，详见下方「车次改号兼容」。
 - **`station_no`**：车次的经停序号（始发=1）。票价接口要求**两位零填充**字符串（`str(no).zfill(2)`），
   见 `transfer._price_map`、`main._plan_tickets_job`。`from_station_no`/`to_station_no` 在 `tickets`/`prices`
   里是 TEXT，比较前统一 `zfill(2)`。
+
+### 车次改号兼容（2026 起，`app/parsers.py` + `train_code_aliases`）
+
+国铁正在重编车次号段，**同一趟车在新旧数据里会同时存在两套身份**，且两套**不是一一对应**：
+
+| 改号批次 | 旧 | 新 | 数字段 |
+|---|---|---|---|
+| 普速（已发生） | `K` / 纯数字 | `V` | 通常保留，但不保证 |
+| 普速（已发生） | `T` | `N` | 通常保留 |
+| 动车组（后续） | `D` | `D` / `T` / `K` | **不一定对应**，只能靠时刻与区间确认 |
+
+因此关联不能只看“车次号相等”，四层降级由近到远：
+
+1. **精确** `(train_no, from, to, date)`；
+2. **改号映射表** `train_code_aliases`（人工确认或脚本学到，**只采纳 1:1**，一对多/多对一视为不确定不套用）；
+3. **同数字段 + 同族**：`K↔V`、`T↔N`，以及 `D↔T/N/K/V` 的改号通道；
+   **桥接族必须发到时刻吻合**才认，否则宁可留空也不把别人的余票挂到本方案上；
+4. **物理发到时刻** `(from, to, date, dep, arr)` 兜底（不再只限普速）。
+
+此外：
+- **判重**（同一趟车不能坐两次）三个引擎（两程、多程 BFS、大屏）**同口径**，证据只有三条：
+  同一 `train_no`、原值/ZNV-ZTK 同码、**已确认的改号映射**（`train_code_aliases`）。
+  字母族（`code_bridge_variants`）只用来**找候选**，不单独作为剪枝依据——
+  `D1234` 与 `T1234` 完全可能是两趟真车，而判重属于“会删方案”的剪枝，宁可漏剪不可误剪。
+  映射由 `learn_train_aliases.py`（同站 + 同到发时刻 + 同始发终到 + 双向唯一）或人工登记补上后，
+  `D1234` 与 `T1234` 即被认作同一趟车；
+- **用户的车次头筛选不受桥接影响**：筛 `D` 不会带出 `T/K` 车次；
+- **大屏 ↔ 时刻表** 关联新增“同区间族”兜底，且必须核对同站到发时刻（`_tt_matches_screen`）。
+
+维护映射：
+
+```bash
+python learn_train_aliases.py            # 预览：同站+同到发时刻+同始发终到站+双向唯一
+python learn_train_aliases.py --apply    # 写入 train_code_aliases（source=auto）
+```
+
+也可用 API：`GET/POST /api/train_aliases`、`DELETE /api/train_aliases/{id}`、
+`POST /api/train_aliases/learn?dry_run=false`；网页在「数据浏览 → 车次改号映射」可预览/写入/人工登记。
 
 ### 入库覆盖策略（`importer._save`）
 
@@ -298,6 +358,18 @@ python crawl_nationwide.py --scope province --province 福建
 
 ### 车站地理坐标与重轨站点合规抓取（`app/geo.py` + `crawl_geo_coords.py`）
 
+> **实验性功能，默认关闭（`SCHEMA_VERSION=3` 起的口径）**：异站换乘、同城回退、站群规则与重轨减时
+> 全部依赖外部坐标与路网推断，一个错坐标就能凭空造出“坐 40 分钟公交去另一个站”的方案。
+> 坐标库与判定规则稳定之前，**搜索侧默认只做同站换乘**（纯时刻表推理，不依赖任何坐标）。
+>
+> - 开关：`settings.geo_experimental`（`0/1`），环境变量 `GEO_EXPERIMENTAL=1` 可覆盖；
+>   网页在「异站与地理」页签勾选，或 `POST /api/config {"geo_experimental": true}`；
+>   当前状态见 `GET /api/config`。
+> - 关闭时 `POST/GET /api/transfers` 与 `/api/transfers/start` 会把 `allow_cross_station=false`、
+>   `cross_radius_km=0`、`fallback_ungeocoded=false`、`transit_discount_on=false`、`active_group_ids=[]`
+>   一并强制归零（**不看客户端怎么传**），响应带 `geo_experimental: false`。
+> - 地理页的数据维护、坐标质检、断点抓取仍可用——它们只写库，不参与搜索结果。
+
 为支撑方案 C 物理距离异站换乘与 3 档重轨邻近减时，提供合规、可断点续跑的 CLI 工具与后台任务 `/api/geo/crawl/start`：
 
 ```bash
@@ -314,8 +386,13 @@ python3 crawl_geo_coords.py --audit-only        # 仅离线运行多维质检与
 - **断点与人工保护**：断点落 `data/crawl_geo_coords_state.json`（记录已完成切片、`wikidata_done`、流量统计），`--reset`/`--force` 可重置；`coord_status='verified'` 的人工校准站永久受保护，不会被批量流覆盖。
 - **多维坐标质检（`audit_station_coords`）**：入库后自动跑三道校验并标出 `coord_status='suspect'`（搜前自动隔离，仅展示于维护队列）：
   1. 中国边界盒检验（`CHINA_BBOX`）；
-  2. 同城中位离群检验（同 `city` 站距城市坐标中位数 `>150km` 标疑，附带 12306「站挂邻县市」豁免意识提示）；
+  2. **同城中位离群检验（按本城离散度自适应）**：阈值 `max(150km, 4σ)`，其中 `σ = 1.4826 × MAD`
+     （同城各站到城市中位坐标距离的中位绝对偏差）。固定 150km 会把呼伦贝尔/酒泉这类跨度数百公里的
+     地级市整城标成 `suspect`，而 `suspect` 站会被地理索引整体隔离，等于合法的跨站换乘被永久堵死；
   3. **`train_stops` 物理速度校验**：遍历同车次相邻经停站，若 `球面距离 / 时刻差 > 420km/h`（飞站异常）自动标记相关站点 `suspect` 与 `coord_issue` 供人工核查。
+- **无坐标同城回退（`fallback_ungeocoded`）的距离闸门**：只看“city 名相同”会把数百公里外的两站当成同城。
+  现在两站都有坐标时按实际距离卡 60km；至少一站缺坐标时用该城已坐标站的跨度（质心×2）作代理，
+  跨度 >100km 直接拒绝回退；整城都没有坐标才保持原行为（仍由显式开关控制）。
 
 ---
 
@@ -626,6 +703,10 @@ python3 crawl_geo_coords.py --audit-only        # 仅离线运行多维质检与
 | `GET /api/stations/resolve?q=&city_mode=` | 实时预览五档选站解析结果与精准报错 |
 | `GET /api/hubs` | 默认全国核心枢纽清单（`MAJOR_HUBS`，31 省会直辖市 + 干线大枢纽） |
 | `GET/POST /api/rate` | 读取/设置限速 |
+| `GET/POST /api/config` | 运行配置：`geo_experimental` 开关、`schema_version`、改号映射条数 |
+| `GET/POST /api/train_aliases` | 车次改号映射：列出/登记（`old_code`/`new_code`/`old_train_no`/`new_train_no`） |
+| `DELETE /api/train_aliases/{id}` | 删除一条改号映射 |
+| `POST /api/train_aliases/learn?dry_run=` | 扫描库内数据学习 1:1 改号映射（`dry_run=true` 只预览） |
 | `POST /api/crawler/reset` | 重置 12306 会话与动态查询 URL |
 | `POST /api/import` | 手动导入原始文本（可指定 api_type 与 ctx） |
 | `POST /api/import/file` | 上传文件导入 |

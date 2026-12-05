@@ -307,6 +307,30 @@ def _train_meta_maps() -> dict:
     return _style_snapshot()["meta"]
 
 
+_alias_cache = {"ver": None, "code": {}, "train_no": {}}
+_alias_lock = threading.Lock()
+
+
+def _alias_snapshot() -> dict:
+    """车次改号映射的只读快照（与 _style_snapshot 同样的整对象原子替换）。"""
+    global _alias_cache
+    ver = db.data_version()
+    snap = _alias_cache
+    if snap["ver"] == ver:
+        return snap
+    with _alias_lock:
+        snap = _alias_cache
+        if snap["ver"] == ver:
+            return snap
+        try:
+            m = db.train_alias_map()
+        except Exception:
+            m = {"code": {}, "train_no": {}}
+        snap = {"ver": ver, "code": m.get("code") or {}, "train_no": m.get("train_no") or {}}
+        _alias_cache = snap
+    return snap
+
+
 def _style_map() -> dict:
     """train_no -> 车底车型（如 CR400BF-Z/CRH380A/25G）。"""
     return _style_snapshot()["map"]
@@ -427,6 +451,43 @@ def _lookup_stop_names(
     return None
 
 
+def _fam_of(code: str | None, train_no: str | None, style_map: dict) -> str:
+    """候选车次的大类：优先用车次号，缺号时退到 12 位 train_no 的主车次码。"""
+    return parsers.train_class_family(
+        code or parsers.train_no_root_code(train_no or ""),
+        is_emu=parsers.is_emu_style(style_map.get(train_no or "")))
+
+
+def _ticket_idents(train_no: str, code: str | None,
+                   alias_no: dict | None = None, alias_code: dict | None = None
+                   ) -> list[tuple[str, str]]:
+    """本车次在“改号前/后”两种身份下的候选 (train_no, code) 列表。
+
+    WHY: 改号后同一物理车次会以两套身份存在于库内——旧批次抓的时刻表/票价一套，新批次抓的
+    大屏/余票另一套。精确匹配失败后必须按别名继续找，否则余票/票价会整片变“未知”。
+    只采用 1:1 映射（见 db.train_alias_map），一对多/多对一视为不确定，不参与自动关联。
+    """
+    out: list[tuple[str, str]] = []
+
+    def _add(no, cd):
+        key = ((no or "").strip(), (cd or "").strip().upper())
+        if key[0] or key[1]:
+            if key not in out:
+                out.append(key)
+
+    _add(train_no, code)
+    cu = (code or "").strip().upper()
+    alt_no = (alias_no or {}).get(train_no) if train_no else None
+    alt_code = (alias_code or {}).get(cu) if cu else None
+    if alt_no:
+        _add(alt_no, alt_code or cu)
+        _add(alt_no, cu)
+    if alt_code:
+        _add(train_no, alt_code)
+        _add(alt_no or train_no, alt_code)
+    return out
+
+
 def _resolve_live_ticket(
     train_no: str,
     code: str | None,
@@ -438,63 +499,85 @@ def _resolve_live_ticket(
     tk_aux: dict | None,
     style_map: dict | None = None,
 ):
-    """三层兼容解析实时余票记录（应对 2026-11-25 普速改字母+重编号导致的 train_no 变更）。
+    """四层兼容解析实时余票记录（应对国铁车次改号导致的 train_no / 车次号变更）。
 
-    1) 精确 (train_no, from, to, date)
-    2) 同大类数字段 (T↔N, K/纯数字↔V, Z↔Z 等) — 严禁与动车组串车
-    3) 普速物理发到时刻 (from, to, date, dep_hm, arr_hm) — 兜底如 K8278→V4278 的数字改号
+    1) 精确 (train_no, from, to, date)；含改号映射表解析出的新旧身份
+    2) 同大类数字段（T↔N、K/纯数字↔V，以及动车组 D↔T/K 的改号通道）
+    3) 物理发到时刻 (from, to, date, dep_hm, arr_hm)——不再只限普速，动车组改号同样要走这条
+
+    WHY 桥接必须靠时刻确认：改号“不完全对应”，同一个数字段在新旧体系里可能各有一趟不同
+    的车（D1234 与 K1234 完全可能是两趟车）。只有发到时刻吻合，才能认定是同一趟改号车；
+    数字段相同但时刻对不上时，宁可留空也不把别人的余票挂到本方案上。
     """
     if not tk_aux or not ftc or not ttc or not dep_date:
         return None
-    rec = tk_aux["by_exact"].get((train_no, ftc, ttc, dep_date))
-    if rec:
-        return rec
     if style_map is None:
         style_map = _style_map()
-    is_emu = parsers.is_emu_style(style_map.get(train_no))
-    fam = parsers.train_class_family(code, is_emu=is_emu)
-    digs = []
-    for src in (code, parsers.train_no_root_code(train_no)):
-        d_val = parsers.train_digits(src)
-        if d_val and d_val not in digs:
-            digs.append(d_val)
-    for dig in digs:
-        cands = tk_aux["by_digits"].get((dig, ftc, ttc, dep_date))
-        if cands:
-            matched = [
-                c for c in cands
-                if (not fam or parsers.train_class_family(
-                    c[1] or parsers.train_no_root_code(c[0]),
-                    is_emu=parsers.is_emu_style(style_map.get(c[0])),
-                ) == fam)
-            ]
-            if matched:
+    alias = _alias_snapshot()
+    idents = _ticket_idents(train_no, code, alias["train_no"], alias["code"])
+
+    # 1) 精确
+    for no, cd in idents:
+        rec = tk_aux["by_exact"].get((no, ftc, ttc, dep_date))
+        if rec:
+            return rec
+
+    # 2) 同数字段：严格同族优先；桥接族必须时刻吻合
+    for no, cd in idents:
+        is_emu = parsers.is_emu_style(style_map.get(no))
+        fam = parsers.train_class_family(cd, is_emu=is_emu)
+        digs = []
+        for src in (cd, parsers.train_no_root_code(no)):
+            d_val = parsers.train_digits(src)
+            if d_val and d_val not in digs:
+                digs.append(d_val)
+        for dig in digs:
+            cands = tk_aux["by_digits"].get((dig, ftc, ttc, dep_date))
+            if not cands:
+                continue
+            strict = [c for c in cands if fam and _fam_of(c[1], c[0], style_map) == fam]
+            if strict:
                 if dep_hm and arr_hm:
-                    exact_tm = [c for c in matched if c[4] == dep_hm and c[5] == arr_hm]
+                    exact_tm = [c for c in strict if c[4] == dep_hm and c[5] == arr_hm]
                     if exact_tm:
                         return exact_tm[-1]
                 # WHY: 同数字段可能对应多趟真实车次（如 K8278/V4278 与另一趟同号车）。
                 # 时刻对不上且候选不唯一时若随手取最后一条，会把别的车次的席别余票挂到本方案上；
                 # 此时跳过该数字段（继续尝试其他数字段/时刻兜底），宁可留空也不串车。
-                if len(matched) == 1:
-                    return matched[0]
+                if len(strict) == 1:
+                    return strict[0]
                 continue
-    if (not code or parsers.is_conv_code(code, is_emu=is_emu)) and dep_hm and arr_hm:
+            if not (dep_hm and arr_hm):
+                continue
+            bridged = [
+                c for c in cands
+                if c[4] == dep_hm and c[5] == arr_hm
+                and parsers.bridge_compatible(cd, is_emu, c[1] or parsers.train_no_root_code(c[0]),
+                                              parsers.is_emu_style(style_map.get(c[0])))
+            ]
+            if len(bridged) == 1:
+                return bridged[0]
+
+    # 3) 物理发到时刻兜底（同族 → 桥接唯一 → 完全无车型信息时的唯一候选）
+    if dep_hm and arr_hm:
         cands = tk_aux["by_sched"].get((ftc, ttc, dep_date, dep_hm, arr_hm))
         if cands:
-            conv = [
-                c for c in cands
-                if parsers.is_conv_code(c[1], is_emu=parsers.is_emu_style(style_map.get(c[0])))
-            ]
-            if conv:
+            for no, cd in idents:
+                is_emu = parsers.is_emu_style(style_map.get(no))
+                fam = parsers.train_class_family(cd, is_emu=is_emu)
                 if fam:
-                    same_fam = [
-                        c for c in conv
-                        if parsers.train_class_family(c[1], is_emu=parsers.is_emu_style(style_map.get(c[0]))) == fam
-                    ]
+                    same_fam = [c for c in cands if _fam_of(c[1], c[0], style_map) == fam]
                     if same_fam:
                         return same_fam[-1]
-                return conv[-1]
+                bridged = [
+                    c for c in cands
+                    if parsers.bridge_compatible(cd, is_emu, c[1] or parsers.train_no_root_code(c[0]),
+                                                  parsers.is_emu_style(style_map.get(c[0])))
+                ]
+                if len(bridged) == 1:
+                    return bridged[0]
+            if len(cands) == 1 and not (code or "").strip():
+                return cands[0]
     return None
 
 
@@ -1498,6 +1581,11 @@ def _search_screen(trains, fkeys, tkeys, day_min, query_date, min_wait, max_wait
     direct, transfers = [], []
     sorted_fkeys = sorted(fkeys)
     n_at_from = len(at_from)
+    # WHY: 改号车的“同车判重”只认**已确认**的映射（人工或脚本学到），不靠车次头相似度猜。
+    # 反过来猜（例如把 D1234 与 K1234 当同一趟）会误剪掉真实存在的“两趟同数字车”方案；
+    # 判重属于会删方案的剪枝，宁可漏剪也不能误剪。
+    alias_no = _alias_snapshot()["train_no"]
+    alias_code = _alias_snapshot()["code"]
     for f_idx, tn in enumerate(at_from, 1):
         _check_cancel(cancel_event)
         if sub_cb is not None:
@@ -1529,6 +1617,8 @@ def _search_screen(trains, fkeys, tkeys, day_min, query_date, min_wait, max_wait
         for fo, shift in fo_cands:
             a_code = fo.get("code") or t["code"]
             a_codes = _train_codes(a_code, is_emu=a_emu)
+            a_alias_no = alias_no.get(tn[0])
+            a_alias_code = alias_code.get((a_code or "").strip().upper())
             a_dep = fo["dep"] + shift
             assumed = (shift != 0) or bool(fo.get("bridged"))
             for _k, to in to_obs.get(tn, ()):
@@ -1604,8 +1694,12 @@ def _search_screen(trains, fkeys, tkeys, day_min, query_date, min_wait, max_wait
                         if not bs or "dep" not in bs:
                             continue
                         b_code = bs.get("code") or b["code"]
-                        b_emu = parsers.is_emu_style(style_map.get(bn[0]))
-                        if bn[0] == tn[0] or (a_codes and (a_codes & _train_codes(b_code, is_emu=b_emu))):
+                        b_cu = (b_code or "").strip().upper()
+                        # 判重三条证据：同一 train_no、原值/ZNV-ZTK 同码、或**已确认的改号映射**
+                        if (bn[0] == tn[0]
+                                or (a_codes and (a_codes & _train_codes(b_code, is_emu=parsers.is_emu_style(style_map.get(bn[0])))))
+                                or (a_alias_no and bn[0] == a_alias_no)
+                                or (a_alias_code and b_cu == a_alias_code)):
                             _add_prune(prune_stats, "repeat_train")
                             continue
                         # 注：n 由 (x+1439)//1440 取上整，n<0 只是抵消停站自带的跨天偏移
@@ -1752,6 +1846,35 @@ def _load_trains(train_filter: set[str] | None = None, cancel_event=None, sub_cb
     return trains
 
 
+def _tt_matches_screen(src, t) -> bool:
+    """改号族内回退前的物理校验：时刻表在该站的到/发必须与大屏观测吻合（按 1440 取模）。
+
+    WHY: 族内回退（D↔T/K）能命中改号车，但也可能把同区间、同族、不同时刻的另一趟车认成
+    同一趟，进而把它的整份停站表贴到当前班次上，污染按站序的折返/越过剪枝。时刻是唯一
+    不随改号改变的物理指纹，必须先对上至少一个已观测停站。
+    """
+    sd = t.get("sd_min")
+    if sd is None:
+        return False
+    for _key, o in (t.get("obs") or {}).items():
+        if not o or o.get("arr") is None:
+            continue
+        tc = (o.get("telecode") or "").strip().upper()
+        nm = o.get("name") or ""
+        for s in src.stops:
+            if tc:
+                if (s.get("telecode") or "").strip().upper() != tc:
+                    continue
+            elif s.get("station_name") != nm:
+                continue
+            if s["arr"] % 1440 != (o["arr"] - sd) % 1440:
+                continue
+            if o.get("dep") is not None and s["dep"] % 1440 != (o["dep"] - sd) % 1440:
+                continue
+            return True
+    return False
+
+
 def _complete_screen_from_tt(screen: dict, tt: list) -> None:
     """用时刻表停站补全大屏班次的缺失经停，使按站序的折返/越过剪枝对残缺班次同样生效。
 
@@ -1760,17 +1883,29 @@ def _complete_screen_from_tt(screen: dict, tt: list) -> None:
     或跨图期都能命中，而反向车次的停站表不会被错贴。
     """
     by_no: dict[str, object] = {}
+    by_code: dict[str, object] = {}
     by_route: dict[tuple, object] = {}
+    by_fam_route: dict[tuple, list] = {}
     for t in tt:
         if len(t.stops) < 2:
             continue
-        route = (t.code, t.stops[0]["station_name"], t.stops[-1]["station_name"])
-        for table, key in ((by_no, t.train_no), (by_route, route)):
+        s0, s1 = t.stops[0], t.stops[-1]
+        route = (t.code, s0["station_name"], s1["station_name"])
+        group_route = (parsers.bridge_group(t.code), s0["station_name"], s1["station_name"])
+        cu = (t.code or "").strip().upper()
+        pairs = [(by_no, t.train_no), (by_route, route)]
+        if cu:
+            pairs.append((by_code, cu))
+        for table, key in pairs:
             cur = table.get(key)
             if cur is None or len(t.stops) > len(cur.stops):
                 table[key] = t
+        bucket = by_fam_route.setdefault(group_route, [])
+        if not any(x.train_no == t.train_no for x in bucket):
+            bucket.append(t)
     if not by_no:
         return
+    alias_code = _alias_snapshot()["code"]
     for run, t in screen.items():
         sd = t.get("sd_min")
         if sd is None or not t.get("obs"):
@@ -1778,6 +1913,18 @@ def _complete_screen_from_tt(screen: dict, tt: list) -> None:
         src = by_no.get(run[0])
         if src is None:
             src = by_route.get((t.get("code"), t.get("start_name"), t.get("end_name")))
+        if src is None:
+            # 改号：先按映射表拿到新车次号，再按同区间族兜底（族内可能有多趟车，必须核对时刻）
+            s_code = (t.get("code") or "").strip().upper()
+            alt = alias_code.get(s_code) if s_code else None
+            if alt:
+                src = by_route.get((alt, t.get("start_name"), t.get("end_name"))) or by_code.get(alt)
+            if src is None and s_code:
+                for cand in by_fam_route.get((parsers.bridge_group(s_code), t.get("start_name"),
+                                              t.get("end_name")), ()):
+                    if _tt_matches_screen(cand, t):
+                        src = cand
+                        break
         if src is None:
             continue
         # WHY: 大屏与 train_stops 增量抓取经常跨越 7 天调图周期或无 date 字段；by_no 优先精准 train_no、
@@ -1829,6 +1976,9 @@ def _search_timetable(trains, fkeys, tkeys, base, min_wait, max_wait, prices, se
     real_tk = real_tk or {}
     n2c = n2c or {}
     style_map = _style_map()
+    _am = _alias_snapshot()
+    alias_no = _am.get("train_no") or {}
+    alias_code = _am.get("code") or {}
     city_of, _, tele_of = cities
     name_of = {tc: nm for nm, tc in tele_of.items()}
     fig_by_no = fig_by_no or {}
@@ -1989,6 +2139,7 @@ def _search_timetable(trains, fkeys, tkeys, base, min_wait, max_wait, prices, se
             sub_cb(phase1_cap + int(a_idx * phase2_span / max(1, n_from)), 100,
                    f"计算时刻表直达/换乘（{n_trains} 车次）：匹配始发 {a_idx}/{n_from}，候选 {len(direct) + len(raw_transfers)} 个")
         a_codes, a_keys, a_canons, a_cities = get_meta(A)
+        a_cu = (A.code or "").strip().upper()
         n_a_stops = len(A.stops)
         for i in fi:
             shift_a = -(A.stops[i]["dep"] // 1440) * 1440
@@ -2083,7 +2234,12 @@ def _search_timetable(trains, fkeys, tkeys, base, min_wait, max_wait, prices, se
 
                     for B, k, b_all_to, _b_to_set in cand_bs:
                         b_codes, b_keys, _b_canons, b_cities = meta_cache[B.train_no]
-                        if B.train_no == A.train_no or (a_codes and (a_codes & b_codes)):
+                        # 判重同 _search_screen：同一 train_no、原值/ZNV-ZTK 同码，或已确认的改号映射
+                        b_cu = (B.code or "").strip().upper()
+                        if (B.train_no == A.train_no
+                                or (a_codes and (a_codes & b_codes))
+                                or (alias_no.get(B.train_no) == A.train_no)
+                                or (a_cu and alias_code.get(b_cu) == a_cu)):
                             _add_prune(prune_stats, "repeat_train")
                             continue
                         b_to = [m for m in b_all_to if m > k]
@@ -2806,6 +2962,13 @@ def _search_multi(services, fkeys, tkeys, base_min, min_wait, max_wait, max_legs
     fig_by_no = fig_by_no or {}
     fig_by_code = fig_by_code or {}
     empty_screen_days = empty_screen_days or set()
+
+    # WHY: 与 _search_screen 保持同一口径——改号后同一趟物理车会以旧/新车次号同时存在，
+    # 多程若只按字面 train_no 判重，会排出“同一趟车被坐两次”的假方案。这里只认**已确认**映射
+    # （train_code_aliases，双向 1:1，由人工或物理时刻唯一证据自动学习），不做字母族猜测。
+    _am = _alias_snapshot()
+    alias_no = _am.get("train_no") or {}
+    alias_code = _am.get("code") or {}
 
     def _multi_leg_not_running(sv, i: int, j: int, n_shift: int) -> bool:
         stops = sv["stops"]
@@ -3649,7 +3812,13 @@ def _search_multi(services, fkeys, tkeys, base_min, min_wait, max_wait, max_legs
                     if is_last and not dest_idx:
                         continue
                     sv = allowed_sv[si]
-                    if sv["train_no"] in state["used_trains"] or (sv_codes and (sv_codes & state["used_codes"])):
+                    # 判重三条证据（与 _search_screen 同口径）：同一 train_no、原值/ZNV-ZTK 同码、
+                    # 或已确认的改号映射（旧车次号↔新车次号，两个方向都算同一趟车）。
+                    sv_cu = (sv.get("code") or "").strip().upper()
+                    if (sv["train_no"] in state["used_trains"]
+                            or (alias_no.get(sv["train_no"]) in state["used_trains"])
+                            or (sv_codes and (sv_codes & state["used_codes"]))
+                            or (sv_cu and (alias_code.get(sv_cu) in state["used_codes"]))):
                         _add_prune(prune_stats, "repeat_train")
                         continue
                     stops = sv["stops"]

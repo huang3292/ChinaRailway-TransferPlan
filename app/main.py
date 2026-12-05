@@ -579,6 +579,71 @@ def reset_crawler_session():
     return {"ok": True}
 
 
+# ---------- 运行配置（实验性功能开关） ----------
+def _config_payload() -> dict:
+    return {
+        "geo_experimental": db.geo_experimental(),
+        "schema_version": db.SCHEMA_VERSION,
+        "train_alias_count": db.rows("SELECT COUNT(*) c FROM train_code_aliases")[0]["c"],
+        "geo_note": "异站换乘/同城回退依赖外部坐标与路网推断，属实验性功能，默认关闭。",
+    }
+
+
+@app.get("/api/config")
+def get_config():
+    return _config_payload()
+
+
+class ConfigBody(BaseModel):
+    geo_experimental: bool | None = None
+
+
+@app.post("/api/config")
+def set_config(body: ConfigBody):
+    if body.geo_experimental is not None:
+        db.set_setting(db.GEO_EXPERIMENTAL_KEY, "1" if body.geo_experimental else "0", bump=True)
+    return _config_payload()
+
+
+# ---------- 车次改号映射 ----------
+class TrainAliasBody(BaseModel):
+    old_train_no: str = ""
+    old_code: str = ""
+    new_train_no: str = ""
+    new_code: str = ""
+    note: str = ""
+
+
+@app.get("/api/train_aliases")
+def list_train_aliases(limit: int = 500):
+    return {
+        "aliases": db.list_train_aliases(limit),
+        "resolved": db.train_alias_map(),
+        "note": "只有 1:1 映射参与自动关联；一对多/多对一会保留在表里但不会被自动套用。",
+    }
+
+
+@app.post("/api/train_aliases")
+def save_train_alias(body: TrainAliasBody):
+    return {"alias": _run(db.save_train_alias, body.old_train_no, body.old_code,
+                          body.new_train_no, body.new_code, "manual", 1.0, body.note)}
+
+
+@app.delete("/api/train_aliases/{alias_id}")
+def delete_train_alias(alias_id: int):
+    return {"deleted": db.delete_train_alias(alias_id)}
+
+
+@app.post("/api/train_aliases/learn")
+def learn_train_aliases(dry_run: bool = True, limit: int = 2000):
+    """从库内大屏/时刻表的数据里找“同一物理车次、不同车次号”的候选映射。
+
+    只采纳双向唯一（1:1）且时刻吻合的证据；dry_run=True 仅预览不落库。
+    """
+    from . import train_alias
+    return train_alias.learn(dry_run=dry_run, limit=limit)
+
+
 # ---------- 导入 ----------
 class ImportBody(BaseModel):
     payload: str
@@ -1704,7 +1769,17 @@ def transfers(from_station: str, to_station: str, date: str,
         min_wait=min_wait, max_wait=max_wait, limit=limit,
     )
     gids = _parse_group_ids(active_group_ids)
-    return _run(
+    # WHY: 异站换乘/同城回退/枢纽半径全部建立在外部坐标与路网推断上，误差会直接变成
+    # “跨站换乘”的错误结论。地理判定在稳定之前默认关闭（见 db.geo_experimental），
+    # 只保留同一车站内换乘——那是纯时刻表推理，不依赖任何坐标。
+    geo_ok = db.geo_experimental()
+    if not geo_ok:
+        allow_cross_station = False
+        cross_radius_km = 0.0
+        transit_discount_on = False
+        fallback_ungeocoded = False
+        gids = []
+    res = _run(
         transfer.search, from_station, to_station, date,
         min_wait, max_wait, limit, max_legs, expand_city, cross_extra, frontier_k,
         prune_level, max_total_min, detour_ratio, prune_dominated,
@@ -1719,6 +1794,9 @@ def transfers(from_station: str, to_station: str, date: str,
         exclude_provinces=exclude_provinces,
         block_unknown_prov=block_unknown_prov,
     )
+    if isinstance(res, dict):
+        res["geo_experimental"] = geo_ok
+    return res
 
 
 class TransferSearchReq(BaseModel):
@@ -1818,6 +1896,13 @@ def _transfer_search_job(job_id: str, ev: threading.Event, body: TransferSearchR
 
     tree_mode = (body.tree_prune_mode or "off").strip().lower()
     eff_legs = _effective_max_legs(body.max_legs, body.include_stations, body.include_stations_mode)
+    geo_ok = db.geo_experimental()
+    # 与 /api/transfers 同一口径：实验性地理关闭时，异站相关参数一律归零（不看客户端怎么传）
+    allow_cross = bool(body.allow_cross_station) and geo_ok
+    cross_radius = body.cross_radius_km if geo_ok else 0.0
+    transit_discount = bool(body.transit_discount_on) and geo_ok
+    fallback_geo = bool(body.fallback_ungeocoded) and geo_ok
+    group_ids = body.active_group_ids if geo_ok else []
     ctrl = None
     if tree_mode in ("live", "step") and eff_legs >= 3:
         ctrl = transfer.TreePruneController(pause_after_layer=(tree_mode == "step"))
@@ -1835,7 +1920,7 @@ def _transfer_search_job(job_id: str, ev: threading.Event, body: TransferSearchR
             max_total_min=body.max_total_min,
             detour_ratio=body.detour_ratio,
             prune_dominated=body.prune_dominated,
-            allow_cross_station=body.allow_cross_station,
+            allow_cross_station=allow_cross,
             hub_only=body.hub_only,
             hub_stations=body.hub_stations,
             allow_prefixes=body.allow_prefixes,
@@ -1846,13 +1931,13 @@ def _transfer_search_job(job_id: str, ev: threading.Event, body: TransferSearchR
             city_mode=body.city_mode,
             from_city_mode=body.from_city_mode,
             to_city_mode=body.to_city_mode,
-            cross_radius_km=body.cross_radius_km,
+            cross_radius_km=cross_radius,
             cross_time_mode=body.cross_time_mode,
-            transit_discount_on=body.transit_discount_on,
+            transit_discount_on=transit_discount,
             transit_discount_min=body.transit_discount_min,
             transit_proximity_m=body.transit_proximity_m,
-            active_group_ids=body.active_group_ids,
-            fallback_ungeocoded=body.fallback_ungeocoded,
+            active_group_ids=group_ids,
+            fallback_ungeocoded=fallback_geo,
             progress_cb=on_prog, cancel_event=ev, sub_cb=on_sub,
             tree_ctrl=ctrl,
             province_mode=body.province_mode,
@@ -1863,6 +1948,8 @@ def _transfer_search_job(job_id: str, ev: threading.Event, body: TransferSearchR
         if ev.is_set():
             _job_update(job_id, status="cancelled")
         else:
+            if isinstance(res, dict):
+                res["geo_experimental"] = geo_ok
             extra_tree = {}
             if ctrl is not None:
                 # WHY: 搜索结束前保留最终分支树摘要与快照（tree_paused 置 False），

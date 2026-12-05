@@ -1,5 +1,6 @@
 import json
 import math
+import os
 import re
 import sqlite3
 import threading
@@ -28,8 +29,9 @@ MIN_TRANSFER_GROUP_EXTRA_MIN = 5
 TRANSFER_FACILITY_STATUSES = ("listed", "not_listed", "unknown")
 
 # WHY: 1 = 无版本号的历史库（只做过 ALTER 补列）；2 = 唯一约束补齐 + fetched_at 单调写入
-# + 迁移回填可重入。版本号写入 PRAGMA user_version，迁移只按“缺什么补什么”执行，可重复运行。
-SCHEMA_VERSION = 2
+# + 迁移回填可重入；3 = 结构向终版收敛（列可空性/默认值也校验并重建）+ 车次改号映射表。
+# 版本号写入 PRAGMA user_version，迁移只按“缺什么补什么”执行，可重复运行。
+SCHEMA_VERSION = 3
 
 
 def bump_data_version() -> int:
@@ -264,6 +266,25 @@ CREATE TABLE IF NOT EXISTS transfer_pair_overrides(
   updated_at TEXT DEFAULT '',
   UNIQUE(a_telecode, b_telecode)
 );
+
+-- 车次改号映射：国铁重编车次号后，同一物理车次在不同批次数据里会同时存在新旧两套
+-- train_no / station_train_code。数字段不一定对应、字母头也可能变（D→T/K），
+-- 只能靠人工确认或物理证据（区间+发到时刻）把两套身份绑定起来。
+CREATE TABLE IF NOT EXISTS train_code_aliases(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  old_train_no TEXT NOT NULL DEFAULT '',
+  old_code TEXT NOT NULL DEFAULT '',
+  new_train_no TEXT NOT NULL DEFAULT '',
+  new_code TEXT NOT NULL DEFAULT '',
+  source TEXT NOT NULL DEFAULT 'manual',
+  confidence REAL NOT NULL DEFAULT 1.0,
+  note TEXT DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT '',
+  UNIQUE(old_train_no, old_code, new_train_no, new_code)
+);
+CREATE INDEX IF NOT EXISTS idx_tca_old ON train_code_aliases(old_code, old_train_no);
+CREATE INDEX IF NOT EXISTS idx_tca_new ON train_code_aliases(new_code, new_train_no);
 """
 
 
@@ -312,22 +333,83 @@ _UNIQUE_KEYS: dict[str, tuple[tuple[str, str], ...]] = {
     "prices": (("train_no", "TEXT"), ("train_date", "TEXT"), ("from_station_no", "TEXT"),
                ("to_station_no", "TEXT"), ("seat_type", "TEXT")),
     "transfer_pair_overrides": (("a_telecode", "TEXT"), ("b_telecode", "TEXT")),
+    "train_code_aliases": (("old_train_no", "TEXT"), ("old_code", "TEXT"),
+                           ("new_train_no", "TEXT"), ("new_code", "TEXT")),
 }
 
 
+def _expected_table_info(conn, table: str) -> dict[str, tuple[str, int, str | None]]:
+    """用一次性临时表解析终版 DDL，得到 {列名: (类型, notnull, 默认值)}。
+
+    WHY: 光看 UNIQUE 不够。老库的 UNIQUE 一直都在，但唯一键列曾经可空、`train_date` 没有
+    DEFAULT ''，这些差异靠 ALTER 补不了，却直接决定 ON CONFLICT 是否真的生效。必须以终版
+    DDL 为准做一次结构对齐，否则“升级到终版 schema”只是句空话。
+    """
+    tmp = f"__expect_{table}"
+    ddl = _table_ddl(table).replace(
+        f"CREATE TABLE IF NOT EXISTS {table}", f"CREATE TEMP TABLE {tmp}", 1
+    )
+    conn.execute(f"DROP TABLE IF EXISTS temp.{tmp}")
+    conn.execute(ddl)
+    info = {r[1]: (str(r[2] or "").upper(), int(r[3] or 0), r[4])
+            for r in conn.execute(f"PRAGMA temp.table_info('{tmp}')")}
+    conn.execute(f"DROP TABLE temp.{tmp}")
+    return info
+
+
+def _col_spec_equal(old: tuple[str, int, str | None], new: tuple[str, int, str | None]) -> bool:
+    ot, on, od = old
+    nt, nn, nd = new
+    if ot != nt or on != nn:
+        return False
+    # 默认值只在 SQLite 给出的文本形式上比较；NULL 与 '' 在声明与行为上都不同，必须区分。
+    return (od or "") == (nd or "")
+
+
+def _needs_rebuild(conn, table: str, keys: tuple[tuple[str, str], ...]) -> bool:
+    """是否需要按终版 DDL 重建：缺唯一键、或共有列的可空性/默认值/类型不一致。
+
+    只比较**双方都存在**的列：旧库里多出来的列（例如第三方分叉版本加的）不构成重建理由，
+    重建时会原样搬运保留，避免“升级即丢列”。
+    """
+    if not _has_unique_key(conn, table, tuple(c for c, _ in keys)):
+        return True
+    old = {r[1]: (str(r[2] or "").upper(), int(r[3] or 0), r[4])
+           for r in conn.execute(f"PRAGMA table_info('{table}')")}
+    if not old:
+        return False
+    want = _expected_table_info(conn, table)
+    for name, spec in want.items():
+        if name in old and not _col_spec_equal(old[name], spec):
+            return True
+    return False
+
+
 def _rebuild_table(conn, table: str, key_affinity: dict[str, str]) -> int:
-    """按最终版 DDL 重建单表：保留每套唯一键的最后一版（rowid 最大），键列 NULL 归一。"""
+    """按最终版 DDL 重建单表：保留每套唯一键的最后一版（rowid 最大），键列 NULL 归一。
+
+    旧库里终版没有的列会被原样搬进新表（同类型 ALTER 补回），保证重建不丢数据。
+    """
     tmp = f"__mig_{table}"
     ddl = _table_ddl(table).replace(
         f"CREATE TABLE IF NOT EXISTS {table}", f"CREATE TABLE {tmp}", 1
     )
     conn.execute(f"DROP TABLE IF EXISTS {tmp}")
     conn.execute(ddl)
-    old_cols = [r[1] for r in conn.execute(f"PRAGMA table_info('{table}')")]
+    old_info = list(conn.execute(f"PRAGMA table_info('{table}')"))
+    old_cols = [r[1] for r in old_info]
     new_cols = [r[1] for r in conn.execute(f"PRAGMA table_info('{tmp}')")]
     if not old_cols:
         return 0
     shared = [c for c in new_cols if c in old_cols]
+    # 终版没有的旧列（分叉/插件加的）：原样补回，避免重建即丢列
+    extra = [c for c in old_cols if c not in new_cols]
+    for _cid, name, typ, _notnull, dflt, _pk in old_info:
+        if name in extra:
+            spec = f" {typ}" if typ else ""
+            if dflt is not None:
+                spec += f" DEFAULT {dflt}"
+            conn.execute(f"ALTER TABLE {tmp} ADD COLUMN {name}{spec}")
     exprs = []
     for c in shared:
         if c in key_affinity:
@@ -336,8 +418,8 @@ def _rebuild_table(conn, table: str, key_affinity: dict[str, str]) -> int:
             exprs.append(c)
     # ORDER BY rowid 升序 + INSERT OR REPLACE：同一唯一键的后到行覆盖先到行，最终保留最新一版。
     conn.execute(
-        f"INSERT OR REPLACE INTO {tmp} ({', '.join(shared)}) "
-        f"SELECT {', '.join(exprs)} FROM {table} ORDER BY rowid"
+        f"INSERT OR REPLACE INTO {tmp} ({', '.join(shared + extra)}) "
+        f"SELECT {', '.join(exprs + extra)} FROM {table} ORDER BY rowid"
     )
     conn.execute(f"DROP TABLE {table}")
     conn.execute(f"ALTER TABLE {tmp} RENAME TO {table}")
@@ -471,15 +553,16 @@ def init_db():
         # 覆盖索引：让 tickets LEFT JOIN raw_payloads 取 fetched_at 时无需读取 raw_payloads 巨型 payload 叶子页
         conn.execute("CREATE INDEX IF NOT EXISTS idx_rp_id_fetched ON raw_payloads(id, fetched_at)")
 
-        # ---- 唯一约束补齐（最终版 schema 的关键一步）----
-        # 旧库建表时没有 UNIQUE，或唯一键列曾是 NULL 列，都会让 ON CONFLICT 失效。
+        # ---- 唯一约束补齐 + 结构向终版收敛 ----
+        # 旧库建表时没有 UNIQUE，或唯一键列曾是 NULL 列，都会让 ON CONFLICT 失效；
+        # 唯一键列的可空性/默认值与终版不一致同样会让“新库能写、旧库写不进”。
         for table, keys in _UNIQUE_KEYS.items():
-            if not _has_unique_key(conn, table, tuple(c for c, _ in keys)):
+            if _needs_rebuild(conn, table, keys):
                 _rebuild_table(conn, table, dict(keys))
         # 重建表会连带删除其索引，必须重新创建。
         _ensure_indexes(conn)
 
-        if prev_ver < SCHEMA_VERSION:
+        if prev_ver < 2:
             # 旧库“有坐标但 coord_status=missing”的行会被地理索引整体忽略，属于迁移遗留的
             # 口径不一致；统一提升为 ok（verified/manual 不受影响）。
             conn.execute(
@@ -490,13 +573,17 @@ def init_db():
             )
             # 覆盖表回填改为幂等 INSERT OR IGNORE（不再以“表是否为空”作为一次性开关），
             # 中途失败后再次启动仍可补齐缺失的 (站, 服务日)。
+            # WHY: 旧库 station_train_date 可空，重建后 NULL 已被归一为空串；若只用它做服务日，
+            # 这批历史行会整片丢失覆盖证据。退到 query_date（大屏的查询日）再兜一次。
             conn.execute(
                 """INSERT OR IGNORE INTO station_screen_coverage
                      (station_telecode,service_date,status,fetched_at,raw_id)
-                   SELECT DISTINCT st.station_telecode,st.station_train_date,'ok',
-                          COALESCE(r.fetched_at,''),st.raw_id
+                   SELECT DISTINCT st.station_telecode,
+                          CASE WHEN COALESCE(st.station_train_date,'')<>''
+                               THEN st.station_train_date ELSE COALESCE(st.query_date,'') END,
+                          'ok', COALESCE(r.fetched_at,''), st.raw_id
                    FROM station_trains st LEFT JOIN raw_payloads r ON r.id=st.raw_id
-                   WHERE st.station_train_date IS NOT NULL AND st.station_train_date<>''"""
+                   WHERE COALESCE(st.station_train_date,'')<>'' OR COALESCE(st.query_date,'')<>''"""
             )
             # 历史余票/票价没有抓取时刻，按 raw_id 从留档回填，供“新不盖旧”判序使用。
             conn.execute(
@@ -922,6 +1009,26 @@ def get_setting(key: str, default=None):
     return r[0]["value"] if r else default
 
 
+GEO_EXPERIMENTAL_KEY = "geo_experimental"
+
+
+def geo_experimental() -> bool:
+    """实验性地理功能总开关（异站换乘 / 同城回退 / 枢纽半径 / 站群规则）。
+
+    WHY: 异站换乘的结论完全由外部坐标与路网推断决定，一个错坐标就能凭空造出“坐 40 分钟公交
+    去另一个站”的方案。坐标库与判定规则稳定之前，产品层默认关闭，只保留同一车站内的换乘
+    ——那是纯时刻表推理，不依赖任何坐标。环境变量 GEO_EXPERIMENTAL 可覆盖库内设置，
+    便于调试与 CI。
+    """
+    env = os.environ.get("GEO_EXPERIMENTAL")
+    if env is not None and str(env).strip() != "":
+        return str(env).strip().lower() in ("1", "true", "yes", "on")
+    try:
+        return str(get_setting(GEO_EXPERIMENTAL_KEY, "0")).strip().lower() in ("1", "true", "yes", "on")
+    except Exception:
+        return False
+
+
 def set_setting(key: str, value, bump: bool = False):
     with _write_lock, tx(bump=bump) as conn:
         conn.execute(
@@ -1341,3 +1448,93 @@ def delete_transfer_pair_override(pair_id: int) -> bool:
     with _write_lock, tx(bump=True) as conn:
         cur = conn.execute("DELETE FROM transfer_pair_overrides WHERE id=?", (pair_id,))
         return cur.rowcount > 0
+
+
+# ---------------- 车次改号映射 ----------------
+# WHY: 国铁重编车次号后，同一物理车次会以两套 (train_no, station_train_code) 同时存在于
+# 库里——旧批次抓的时刻表/票价一套、新批次抓的大屏/余票另一套。数字段不一定对应、字母头
+# 也可能从 D 变成 T/K，任何“按车次号相等”的关联都会断掉。这里存人工确认或脚本学到的高置信
+# 映射，供 transfer 在精确匹配失败后按确定性的别名继续查找（而不是靠猜）。
+
+
+def list_train_aliases(limit: int = 500) -> list[dict]:
+    n = max(1, min(int(limit or 500), 5000))
+    return rows(
+        """SELECT id, old_train_no, old_code, new_train_no, new_code,
+                  source, confidence, note, created_at, updated_at
+           FROM train_code_aliases ORDER BY id DESC LIMIT ?""", (n,))
+
+
+def save_train_alias(old_train_no: str, old_code: str, new_train_no: str, new_code: str,
+                     source: str = "manual", confidence: float = 1.0, note: str = "") -> dict:
+    """登记一条改号映射。old/new 任一端的 train_no 可以留空（只按车次号对齐）。"""
+    o_no = str(old_train_no or "").strip().upper()
+    o_code = str(old_code or "").strip().upper()
+    n_no = str(new_train_no or "").strip().upper()
+    n_code = str(new_code or "").strip().upper()
+    if not (o_code or o_no) or not (n_code or n_no):
+        raise ValueError("改号映射的旧、新两端至少要各有一个车次号或 train_no")
+    if o_no == n_no and o_code == n_code:
+        raise ValueError("改号映射两端完全相同，无需登记")
+    src = (source or "manual").strip().lower()
+    if src not in ("manual", "auto"):
+        raise ValueError("source 必须为 manual 或 auto")
+    conf = float(confidence if confidence is not None else 1.0)
+    conf = 0.0 if conf < 0 else (1.0 if conf > 1 else conf)
+    now_str = cn_now().isoformat(timespec="seconds")
+    with _write_lock, tx(bump=True) as conn:
+        conn.execute(
+            """INSERT INTO train_code_aliases(old_train_no, old_code, new_train_no, new_code,
+                   source, confidence, note, created_at, updated_at)
+               VALUES(?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(old_train_no, old_code, new_train_no, new_code) DO UPDATE SET
+                 source=excluded.source, confidence=excluded.confidence,
+                 note=excluded.note, updated_at=excluded.updated_at""",
+            (o_no, o_code, n_no, n_code, src, conf, (note or "").strip()[:200], now_str, now_str),
+        )
+    return next(
+        r for r in rows(
+            """SELECT id, old_train_no, old_code, new_train_no, new_code,
+                      source, confidence, note, created_at, updated_at
+               FROM train_code_aliases
+               WHERE old_train_no=? AND old_code=? AND new_train_no=? AND new_code=?""",
+            (o_no, o_code, n_no, n_code))
+    )
+
+
+def delete_train_alias(alias_id: int) -> bool:
+    with _write_lock, tx(bump=True) as conn:
+        return conn.execute("DELETE FROM train_code_aliases WHERE id=?", (alias_id,)).rowcount > 0
+
+
+def train_alias_map() -> dict[str, dict[str, str]]:
+    """构建可用于查找的别名索引（双向、只保留 1:1，避免歧义映射串车）。
+
+    WHY: 一对多（同一旧车次被拆成两趟）或多对一（两趟旧车次合并）都属于“不确定”的情形，
+    自动解析时一律不用；这些映射仍保留在表里供人工排查，只是不参与自动关联。
+    """
+    def _one_way(key_col: str, val_col: str, where: str = "") -> dict[str, str]:
+        buckets: dict[str, set[str]] = {}
+        for r in rows(
+            f"""SELECT {key_col} AS k, {val_col} AS v FROM train_code_aliases
+                WHERE {key_col} <> '' AND {val_col} <> '' {where}"""
+        ):
+            buckets.setdefault(r["k"], set()).add(r["v"])
+        return {k: next(iter(v)) for k, v in buckets.items() if len(v) == 1}
+
+    fwd_code = _one_way("old_code", "new_code")
+    rev_code = _one_way("new_code", "old_code")
+    fwd_no = _one_way("old_train_no", "new_train_no")
+    rev_no = _one_way("new_train_no", "old_train_no")
+    # 双向合并：同一 key 在两个方向上指向不同值时视为歧义，直接剔除。
+    code: dict[str, str] = {}
+    for k in set(fwd_code) | set(rev_code):
+        vals = {v for v in (fwd_code.get(k), rev_code.get(k)) if v}
+        if len(vals) == 1:
+            code[k] = next(iter(vals))
+    no: dict[str, str] = {}
+    for k in set(fwd_no) | set(rev_no):
+        vals = {v for v in (fwd_no.get(k), rev_no.get(k)) if v}
+        if len(vals) == 1:
+            no[k] = next(iter(vals))
+    return {"code": code, "train_no": no}

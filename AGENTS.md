@@ -25,6 +25,16 @@
 ## 领域铁律（改动易踩）
 - 跨表关联用 `train_no`（12306 内部哈希），展示用 `station_train_code`（人读车次号），
   二者不可混用；同一车次不同日期/接口 `train_no` 可能不同。
+- **车次改号**：普速已改（`K↔V`、`T↔N`），动车组随后改且**不一一对应**（`D` 可能变 `D/T/K`）。
+  关联必须走四层降级（精确 → `train_code_aliases` 映射表 → 同族数字段 → 物理发到时刻），
+  桥接族**必须时刻吻合**才认；`code_bridge_variants` 只用于“找候选”，**不得**用于车次头筛选。
+- **“同一趟车不能坐两次”的判重（两程/多程/大屏三个引擎必须同口径）**：证据只有
+  同一 `train_no`、原值/ZNV-ZTK 同码、**已确认映射**（`train_code_aliases` 的 1:1）。
+  字母族相似**不能**单独剪枝——判重会删掉真实方案（`D1234` 与 `T1234` 可能是两趟真车），
+  宁可漏剪；映射由 `learn_train_aliases.py` 从物理证据（同站同到发、双向唯一）学会。
+- **地理判定是实验性功能，默认关闭**（`db.geo_experimental()`，`settings.geo_experimental`）：
+  关闭时产品层把 `allow_cross_station/cross_radius_km/fallback_ungeocoded/transit_discount_on/
+  active_group_ids` 一律归零。别在 `transfer.py` 里做这个开关——那里是引擎，测试与脚本要能显式开启。
 - 票价/余票的 `station_no` 比较前 `zfill(2)`；`prices` 唯一键列空值置 `""` 而非 NULL。
 - 余票乘车日期以**查询日期**为准，勿用 `start_train_date`（始发日）。
 - 返程车次停站表不一定一样（Z126 停莆田、Z125 不停），车次码不一致**不能**当反向证据。
@@ -32,6 +42,9 @@
   别在 `search()` 里原地改，也别 `del screen, tt`。
 - 缓存失效只看 `db.data_version()`（进程内写入代数 + db/-wal 的 `mtime_ns`/`size`）；
   外部脚本正常写入 SQLite 会改变文件元数据并在下次查询时自动重建缓存（仅文件签名未变时才需手动重启）。
+- **schema 只能靠重建表演进**：SQLite 无法 `ALTER` 补 `UNIQUE`、改 `NOT NULL`/默认值。
+  `init_db()` 用 `_needs_rebuild`（唯一键 + 列类型/notnull/默认值）逐表比对终版 DDL，只在不一致时重建，
+  并保留老库里的额外列与 `id`。新增列务必同时写 `ALTER` 分支，否则老库永远拿不到。
 
 ## Git 与运维
 - 高危操作（push、reset、删除、覆盖）前先备份、验证零丢失、展示差异。

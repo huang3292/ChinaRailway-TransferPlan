@@ -1,6 +1,7 @@
 """解析 12306 各接口的原始返回，格式与官方 API 完全一致。"""
 import json
 import re
+from functools import lru_cache
 from datetime import date
 
 # leftTicket 竖线分隔字段索引（2026-11 实测）
@@ -169,6 +170,108 @@ def is_conv_code(code: str | None, is_emu: bool = False) -> bool:
     return train_class_family(code, is_emu=is_emu) in ("Z", "TN", "KV")
 
 
+# ---------- 车次头改号兼容（2026 起） ----------
+# WHY: 国铁正在重编车次号段。普速先改（K↔V、T↔N，见 _convert_part），动车组随后也要改，
+# 而且**不是一一对应**——同一个物理车次在旧数据里写作 D1234，新数据里可能变成 T1234 或
+# K1234（字母不再严格表示动车/普速）。因此字母只能用来圈定“候选”，是否真的是同一趟车
+# 必须由数字段、发到时刻、始发终到站这些物理证据确认（见 transfer._resolve_live_ticket）。
+_BRIDGE_PAIRS: tuple[tuple[str, str], ...] = (
+    ("D", "TN"),   # 动车组 D ↔ 普速 T/N
+    ("D", "KV"),   # 动车组 D ↔ 普速 K/纯数字
+)
+
+
+def bridge_family(code: str | None, is_emu: bool = False) -> str:
+    """改号兼容用的车次大类：D / TN / KV / Z / 其余字母。
+
+    与 train_class_family 的差别：这里**不看 is_emu**。改号后会出现“车底是动车、车次头却是
+    T/K”的数据，若按 is_emu 直接取字母就会落到 "T" 这个独立大类里，桥接永远匹配不上。
+    同理 G/C/X/S/Y 不做桥接（目前没有改号证据），仍保持各自独立。
+    """
+    raw = (code or "").strip().upper()
+    if not raw:
+        return ""
+    part = raw.split("/")[0].strip()
+    m = _PART_LETTER_RE.match(part)
+    if not m:
+        p = part[:1]
+        return p if p.isalpha() else ""
+    pfx = m.group(1)
+    if pfx == "D":
+        return "D"
+    if pfx in ("T", "N"):
+        return "TN"
+    if pfx in ("K", "V", ""):
+        return "KV"
+    return pfx
+
+
+def bridge_compatible(code_a: str | None, is_emu_a: bool,
+                      code_b: str | None, is_emu_b: bool) -> bool:
+    """两个车次头是否属于“可能因改号而互转”的同一候选族（不代表一定是同一趟车）。"""
+    fa = bridge_family(code_a, is_emu=is_emu_a)
+    fb = bridge_family(code_b, is_emu=is_emu_b)
+    if not fa or not fb:
+        return False
+    if fa == fb:
+        return True
+    return (fa, fb) in _BRIDGE_PAIRS or (fb, fa) in _BRIDGE_PAIRS
+
+
+def bridge_families(code: str | None, is_emu: bool = False) -> frozenset[str]:
+    """该车次可桥接的候选族集合（含自身）。"""
+    fam = bridge_family(code, is_emu=is_emu)
+    if not fam:
+        return frozenset()
+    out = {fam}
+    for a, b in _BRIDGE_PAIRS:
+        if fam == a:
+            out.add(b)
+        elif fam == b:
+            out.add(a)
+    return frozenset(out)
+
+
+def bridge_group(code: str | None, is_emu: bool = False) -> str:
+    """桥接族的统一分组 id：D / TN / KV 同属一个改号通道，其余仍按字母独立。
+
+    用于“同区间 + 同族”索引 key：D1234 与 T1234 必须落进同一个桶才能对上，
+    但桶里可能有多趟车，最终仍需靠时刻证据筛选（见 transfer._tt_matches_screen）。
+    """
+    fam = bridge_family(code, is_emu=is_emu)
+    return "D-TN-KV" if fam in ("D", "TN", "KV") else fam
+
+
+@lru_cache(maxsize=16384)
+def code_bridge_variants(code: str | None) -> frozenset[str]:
+    """车次号在改号候选族内的全部写法（D1234 → D/T/N/K/V + 1234）。
+
+    仅用于“是否同一趟车/同一车次”的判重与关联，**不得**用于用户的车次头筛选：
+    否则筛选 D 会带出 T/K 车次，用户无法只保留动车组。
+    """
+    raw = (code or "").strip().upper()
+    if not raw:
+        return frozenset()
+    out: set[str] = set()
+    for part in raw.split("/"):
+        p = part.strip()
+        if not p:
+            continue
+        out.add(p)
+        m = _PART_LETTER_RE.match(p)
+        if not m:
+            continue
+        pfx, num = m.group(1), m.group(2)
+        fam = bridge_family(p)
+        if fam == "D":
+            out.update({"T" + num, "N" + num, "K" + num, "V" + num})
+        elif fam == "TN":
+            out.update({"D" + num, ("N" if pfx == "T" else "T") + num})
+        elif fam == "KV":
+            out.update({"D" + num, ("V" if pfx == "K" else "K") + num})
+    return frozenset(out)
+
+
 def _convert_part(part: str, mode: str, is_emu: bool = False) -> str:
     m = _PART_LETTER_RE.match(part)
     if not m or is_emu:
@@ -200,6 +303,7 @@ def convert_train_code(code: str | None, mode: str = "raw", is_emu: bool = False
     return "/".join(_convert_part(p, mode, is_emu=is_emu) for p in parts)
 
 
+@lru_cache(maxsize=16384)
 def train_code_variants(code: str | None, is_emu: bool = False) -> frozenset[str]:
     """返回车次在原值、新版(ZNV)与旧版(ZTK)口径下的全部大写分段集合。"""
     raw = (code or "").strip().upper()

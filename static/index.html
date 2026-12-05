@@ -567,6 +567,10 @@ button.drawer-btn .cnt{display:inline-block;background:var(--blue);color:#fff;bo
         <span class="mono" id="s-cross-preview" style="color:var(--muted);font-size:11px">智能计价(R=20km)：分段线性基础加时 + 大站枢纽(+5m) - 双端重轨邻近估算减时，有效要求 ≥20m</span>
       </div>
       <div class="toolbar-note"><span class="toolbar-warn">异站、地理、换乘组与站对规则均为实验性功能，结果不确保可用。</span></div>
+      <div class="toolbar-note" id="s-geo-gate-note" style="display:none">
+        <span class="toolbar-warn">异站换乘（地理判定）当前已关闭：服务端只搜同站换乘。开启后才会按物理半径/换乘组生成跨站方案。</span>
+        <button type="button" class="mini" id="s-geo-enable" style="margin-left:8px">开启实验性地理</button>
+      </div>
       <div class="row">
         <div style="flex:1.6;min-width:250px">
           <label>换乘方式（桌面三态 / 移动端弹层单选）</label>
@@ -801,6 +805,10 @@ button.drawer-btn .cnt{display:inline-block;background:var(--blue);color:#fff;bo
 <!-- ============ 异站与地理（独立页签） ============ -->
 <section class="tab" id="tab-geo">
   <div class="toolbar-note"><span class="toolbar-warn">实验性功能：车站坐标、重轨邻近、异站换乘、自定义换乘组与站对规则不确保可用。</span></div>
+  <div class="toolbar-note" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+    <label class="chk-inline" style="margin:0"><input type="checkbox" id="g-experimental"> 启用实验性地理（开启后异站换乘才会参与搜索）</label>
+    <span class="mono" id="g-experimental-state" style="color:var(--muted);font-size:11px">当前：关闭（仅同站换乘）</span>
+  </div>
   <div class="card" id="geo-card">
     <h3>车站地理坐标与重轨邻近（Overpass + Wikidata 合规采集）</h3>
     <div class="stats" id="g-stats"></div>
@@ -1140,6 +1148,27 @@ button.drawer-btn .cnt{display:inline-block;background:var(--blue);color:#fff;bo
     <div class="scroll" id="b-trains" style="margin-top:10px"></div>
     <div class="scroll" id="b-timetable" style="margin-top:10px"></div>
   </div>
+  <div class="card">
+    <h3>车次改号映射（新旧车次号对应）</h3>
+    <div class="toolbar-note">
+      <span class="toolbar-warn">国铁重编车次号后，同一趟车会以两套编号留在库里（旧批次时刻表 vs 新批次大屏/余票）。
+      数字段不一定对应、字母头也可能从 D 变成 T/K，所以只能靠映射表把它们连起来。自动候选只用
+      “同站 + 同到发时刻 + 同始发终到站 + 双向唯一”的证据，有歧义一律不写。</span>
+    </div>
+    <div class="row" style="margin-top:10px">
+      <div style="flex:0 0 auto"><button class="btn sec" id="ta-learn">扫描可自动识别的映射（预览）</button></div>
+      <div style="flex:0 0 auto"><button class="btn" id="ta-apply" disabled>写入预览结果</button></div>
+    </div>
+    <div class="msg" id="ta-msg"></div>
+    <div class="row" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border-light)">
+      <div><label>旧车次号</label><input id="ta-old-code" placeholder="如 D1234"></div>
+      <div><label>旧 train_no（可空）</label><input id="ta-old-no" placeholder="12 位内部编号"></div>
+      <div><label>新车次号</label><input id="ta-new-code" placeholder="如 T1234"></div>
+      <div><label>新 train_no（可空）</label><input id="ta-new-no" placeholder="12 位内部编号"></div>
+      <div style="flex:0"><button class="btn sec" id="ta-add">人工登记</button></div>
+    </div>
+    <div class="scroll" id="ta-list" style="margin-top:10px"></div>
+  </div>
 </section>
 
 <!-- ============ 显示设置（第 5 选项卡） ============ -->
@@ -1342,7 +1371,7 @@ function switchTab(tabName){
   if(tabName==='search'){loadSearchCrossMeta();if(typeof updateStaleBanner==='function')updateStaleBanner();}
   if(tabName==='geo'){loadGeoAll();}
   if(tabName==='crawl'){loadRate();if(!crawlScopeMetaLoaded)loadCrawlScopeMeta($('cs-province').value);}
-  if(tabName==='browse')loadStats();
+  if(tabName==='browse'){loadStats();loadAliases();}
   if(tabName==='display')renderDisplaySettings();
 }
 document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>switchTab(b.dataset.tab));
@@ -2851,6 +2880,64 @@ const SEARCH_DEFAULTS={
 
 let transferScope='all',hideFallbackPlans=false,hideSuspectPlans=false,groupsLoaded=false,cachedGroups=[];
 let provinceMode='off',selectedProvinces=[];
+// 实验性地理总开关（以服务端 /api/config 为准）：关闭时前端同步禁用异站选项并强制同站换乘
+let geoExperimental=false,_preGeoScope=null;
+
+function applyGeoGate(){
+  const off=!geoExperimental;
+  if(off&&transferScope!=='only_same'){
+    if(_preGeoScope===null)_preGeoScope=transferScope;
+    transferScope='only_same';
+    if(typeof syncSearchDrawerUI==='function'){try{syncSearchDrawerUI();}catch(_e){}}
+  }else if(!off&&_preGeoScope&&_preGeoScope!=='only_same'){
+    transferScope=_preGeoScope;_preGeoScope=null;
+    if(typeof syncSearchDrawerUI==='function'){try{syncSearchDrawerUI();}catch(_e){}}
+  }
+  const note=$('s-geo-gate-note');
+  if(note)note.style.display=off?'block':'none';
+  const seg=$('s-scope-seg');
+  if(seg)seg.querySelectorAll('button[data-scope]').forEach(b=>{
+    const block=off&&b.dataset.scope!=='only_same';
+    b.disabled=block;
+    b.title=block?'实验性地理已关闭：请到「异站与地理」标签页开启':'';
+    b.classList.toggle('active',b.dataset.scope===transferScope);
+  });
+  const sheet=$('scope-sheet');
+  if(sheet)sheet.querySelectorAll('[data-scope-opt]').forEach(o=>{
+    const block=off&&o.dataset.scopeOpt!=='only_same';
+    o.disabled=block;
+    o.style.opacity=block?'0.5':'';
+  });
+  const cb=$('g-experimental');
+  if(cb)cb.checked=!off;
+  const st=$('g-experimental-state');
+  if(st)st.textContent=off?'当前：关闭（仅同站换乘）':'当前：开启（异站换乘参与搜索）';
+}
+
+async function setGeoExperimental(on){
+  try{
+    const c=await post('/api/config',{geo_experimental:!!on});
+    geoExperimental=!!c.geo_experimental;
+    applyGeoGate();
+    if(R){page=1;render();refreshAutoQuery();}
+    return true;
+  }catch(e){
+    const box=$('g-msg')||$('s-msg');
+    if(box)msg(box.id,e.message,false);
+    applyGeoGate();
+    return false;
+  }
+}
+
+async function loadAppConfig(){
+  try{
+    const c=await api('/api/config');
+    geoExperimental=!!c.geo_experimental;
+  }catch(_e){
+    geoExperimental=false;   // 取不到配置就按“关闭”处理，宁可少选项也不要给出不可靠的跨站方案
+  }
+  applyGeoGate();
+}
 let searchPrefs={...SEARCH_DEFAULTS};
 let localFilterDiffNote='',lastSearchDelta=null;
 let openDrawers=new Set();
@@ -3083,7 +3170,11 @@ function readRawSearchState(){
 function deriveSearchConfig(raw){
   const isDirect=raw.schemeType==='direct';
   const effScope=isDirect?'frozen':raw.transferScope;
-  const allowCross=!isDirect&&raw.transferScope!=='only_same';
+  // WHY: 异站换乘完全由外部坐标/路网推断决定，一个错坐标就能造出“坐 40 分钟公交去另一个站”的
+  // 方案。服务端默认关闭（db.geo_experimental），前端也必须同口径，否则界面上选了“同站+异站”
+  // 却始终只出同站结果，用户会以为是搜索坏了。
+  const geoOff=!geoExperimental;
+  const allowCross=!isDirect&&!geoOff&&raw.transferScope!=='only_same';
   const sameFlag=isDirect?'':(raw.transferScope==='only_same'?'1':(raw.transferScope==='only_cross'?'0':''));
   const crossActive=allowCross;
   const isFixed=crossActive&&raw.crossTimeMode==='fixed';
@@ -5965,9 +6056,74 @@ attachEnter(['s-from','s-to','s-f-str','s-t-str','s-from-mix','s-to-mix','s-date
 attachEnter(['w-from','w-to','w-date'],'w-go');
 attachEnter(['c-station','c-date'],'c-st-go');
 attachEnter(['c-from','c-to','c-t-date'],'c-t-go');
+// ---------- 车次改号映射 ----------
+let taPreview=null;
+function renderAliasList(d){
+  const box=$('ta-list');if(!box)return;
+  const items=(d&&d.aliases)||[];
+  if(!items.length){box.innerHTML='<div class="toolbar-note">暂无映射。可用上方「扫描可自动识别的映射」生成候选，或人工登记。</div>';return;}
+  const rows=items.map(a=>`<tr>
+    <td class="mono">${esc(a.old_code||'--')}</td><td class="mono">${esc(a.old_train_no||'--')}</td>
+    <td class="mono">${esc(a.new_code||'--')}</td><td class="mono">${esc(a.new_train_no||'--')}</td>
+    <td>${esc(a.source)}</td><td>${a.confidence!=null?(+a.confidence).toFixed(2):'--'}</td>
+    <td>${esc(a.note||'')}</td>
+    <td><button class="mini" data-del-alias="${a.id}">删除</button></td></tr>`).join('');
+  box.innerHTML=`<table class="tbl"><thead><tr><th>旧车次号</th><th>旧 train_no</th><th>新车次号</th>
+    <th>新 train_no</th><th>来源</th><th>置信度</th><th>备注</th><th></th></tr></thead><tbody>${rows}</tbody></table>`;
+  box.querySelectorAll('[data-del-alias]').forEach(b=>{
+    b.onclick=async()=>{
+      try{await api('/api/train_aliases/'+b.dataset.delAlias,{method:'DELETE'});await loadAliases();msg('ta-msg','已删除',true);}
+      catch(e){msg('ta-msg',e.message,false);}
+    };
+  });
+}
+async function loadAliases(){
+  try{renderAliasList(await api('/api/train_aliases'));}catch(e){msg('ta-msg',e.message,false);}
+}
+if($('ta-learn')){
+  $('ta-learn').onclick=async()=>{
+    $('ta-learn').disabled=true;
+    try{
+      taPreview=await api('/api/train_aliases/learn?dry_run=true&limit=2000',{method:'POST'});
+      const n=taPreview.proposal_count||0;
+      msg('ta-msg',n?`发现 ${n} 条 1:1 候选（歧义跳过 ${taPreview.ambiguous} 条）。确认后点「写入预览结果」。`
+                    :'没有找到可自动确认的映射（可能是数据里没有同站同刻的双编号记录，或存在歧义）。',!!n);
+      $('ta-apply').disabled=!n;
+    }catch(e){msg('ta-msg',e.message,false);}
+    finally{$('ta-learn').disabled=false;}
+  };
+}
+if($('ta-apply')){
+  $('ta-apply').onclick=async()=>{
+    $('ta-apply').disabled=true;
+    try{
+      const r=await api('/api/train_aliases/learn?dry_run=false&limit=2000',{method:'POST'});
+      msg('ta-msg',`已写入 ${r.saved} 条自动映射`,true);
+      taPreview=null;
+      await loadAliases();
+    }catch(e){msg('ta-msg',e.message,false);}
+  };
+}
+if($('ta-add')){
+  $('ta-add').onclick=async()=>{
+    const body={old_code:$('ta-old-code').value.trim(),old_train_no:$('ta-old-no').value.trim(),
+                new_code:$('ta-new-code').value.trim(),new_train_no:$('ta-new-no').value.trim()};
+    if(!body.old_code&&!body.old_train_no){msg('ta-msg','旧车次号与旧 train_no 至少填一个',false);return;}
+    if(!body.new_code&&!body.new_train_no){msg('ta-msg','新车次号与新 train_no 至少填一个',false);return;}
+    try{
+      await post('/api/train_aliases',body);
+      $('ta-old-code').value='';$('ta-old-no').value='';$('ta-new-code').value='';$('ta-new-no').value='';
+      msg('ta-msg','已登记',true);
+      await loadAliases();
+    }catch(e){msg('ta-msg',e.message,false);}
+  };
+}
 attachEnter(['b-q'],'b-go');
 attachEnter(['g-st-q'],'g-st-load');
+if($('s-geo-enable'))$('s-geo-enable').onclick=()=>setGeoExperimental(true);
+if($('g-experimental'))$('g-experimental').onchange=e=>setGeoExperimental(e.target.checked);
 loadSearchCrossMeta();
+loadAppConfig();
 </script>
 </body>
 </html>
