@@ -446,8 +446,10 @@ def parse_station_screen(payload: dict, ctx: dict) -> list[dict]:
         msg = str(payload.get("errorMsg") or payload.get("messages") or "")
         raise ValueError(f"车站大屏返回应为 data 数组（非权威空结果）：{msg[:120]}")
     out = []
+    skipped = 0
     for t in data:
         if not isinstance(t, dict) or "station_train_code" not in t:
+            skipped += 1
             continue
         out.append({
             "station_telecode": t.get("station_telecode") or ctx.get("station"),
@@ -489,6 +491,12 @@ def parse_station_screen(payload: dict, ctx: dict) -> list[dict]:
         raise ValueError(
             f"车站大屏返回 {len(data)} 条但均缺少 station_train_code，疑似字段结构变化；"
             "本次按失败处理以保留已有数据"
+        )
+    if data and skipped / len(data) >= 0.5:
+        # 过半行解析不出核心字段：同样按结构变化处理，避免用残缺快照整体替换已有数据
+        raise ValueError(
+            f"车站大屏返回 {len(data)} 条中有 {skipped} 条缺少 station_train_code（超过一半），"
+            "疑似字段结构变化；本次按失败处理以保留已有数据"
         )
     return out
 

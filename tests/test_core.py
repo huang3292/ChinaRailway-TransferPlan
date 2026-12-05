@@ -5029,8 +5029,19 @@ class TestFifthRoundFixes(TempDBTestCase):
         ctx = {"station": "VNP", "date": "2026-11-21"}
         with self.assertRaises(ValueError):
             parsers.parse_station_screen({"data": [{"foo": 1}, {"bar": 2}], "errorMsg": ""}, ctx)
+        # 过半行缺核心字段同样视为结构变化，不用残缺快照替换已有数据
+        with self.assertRaises(ValueError):
+            parsers.parse_station_screen(
+                {"data": [{"station_train_code": "G1", "train_no": "TNG1"}, {"foo": 1}, {"bar": 2}],
+                 "errorMsg": ""}, ctx)
         # 真正的空数组仍是合法空结果（不打补丁误伤）
         self.assertEqual(parsers.parse_station_screen({"data": [], "errorMsg": ""}, ctx), [])
+        # 少量脏行（<50%）不阻断正常入库
+        rows = parsers.parse_station_screen(
+            {"data": [{"station_train_code": "G1", "train_no": "TNG1"},
+                      {"station_train_code": "G2", "train_no": "TNG2"},
+                      {"foo": 1}], "errorMsg": ""}, ctx)
+        self.assertEqual([r["station_train_code"] for r in rows], ["G1", "G2"])
 
     def test_run_crawl_empty_scope_raises_but_offset_beyond_range_is_empty(self):
         import crawl_all_timetables as cat
