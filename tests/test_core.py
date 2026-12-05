@@ -229,6 +229,42 @@ class TestTransferFixes(TempDBTestCase):
             k_not_running=True, p_not_running=False,
         ))
 
+    def test_dominance_respects_used_trains(self):
+        # BUG-1: k 用过 T1、p 用过 T2，k 虽更早到达但 p 才是后续唯一能接 T1 的分支，
+        # 已用车次集合不满足 k⊆p 时不得支配，否则漏解。
+        k_used = frozenset(("T1",))
+        p_used = frozenset(("T2",))
+        self.assertFalse(transfer._dominates(
+            1, 0, 100, (), 0, 999999, 100.0, 2,
+            1, 0, 110, (), 0, 999999, 100.0, 2,
+            k_used_trains=k_used, p_used_trains=p_used,
+        ))
+        # k 的已用车次是 p 的子集时才允许支配
+        self.assertTrue(transfer._dominates(
+            1, 0, 100, (), 0, 999999, 100.0, 2,
+            1, 0, 110, (), 0, 999999, 100.0, 2,
+            k_used_trains=frozenset(("T1",)),
+            p_used_trains=frozenset(("T1", "T2")),
+        ))
+        # 车次码维度同样必须满足子集
+        self.assertFalse(transfer._dominates(
+            1, 0, 100, (), 0, 999999, 100.0, 2,
+            1, 0, 110, (), 0, 999999, 100.0, 2,
+            k_used_codes=frozenset(("G1",)), p_used_codes=frozenset(("G2",)),
+        ))
+
+    def test_dominance_cost_unknown_does_not_beat_known(self):
+        # BUG-2: k 价格未知、p 价格已知时不得判支配，否则误删已知低价方案。
+        self.assertFalse(transfer._dominates(
+            1, 0, 100, (), 0, 999999, None, 0,
+            1, 0, 110, (), 0, 999999, 30.0, 2,
+        ))
+        # 双方都未知时仍可按车型分级保守比较
+        self.assertTrue(transfer._dominates(
+            1, 0, 100, (), 0, 999999, None, 0,
+            1, 0, 110, (), 0, 999999, None, 2,
+        ))
+
     def test_timetable_running_fig_uses_actual_service_date(self):
         from datetime import date, datetime
 

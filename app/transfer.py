@@ -856,8 +856,12 @@ def _dominates(k_legs: int, k_start: int, k_arr: int, k_hubs: tuple,
                p_passed: frozenset | set | None = None,
                p_closed: frozenset | set | None = None,
                k_not_running: bool = False,
-               p_not_running: bool = False) -> bool:
-    """同级同枢纽支配判定：价格更低、换乘更稳妥、或路径已访问站/城集合未严格包络时不剪除。"""
+               p_not_running: bool = False,
+               k_used_trains: frozenset | set | None = None,
+               k_used_codes: frozenset | set | None = None,
+               p_used_trains: frozenset | set | None = None,
+               p_used_codes: frozenset | set | None = None) -> bool:
+    """同级同枢纽支配判定：价格更低、换乘更稳妥、或路径禁用集未严格包络时不剪除。"""
     if k_not_running != p_not_running:
         return False
     if k_legs > p_legs or k_start < p_start or k_arr > p_arr:
@@ -868,16 +872,26 @@ def _dominates(k_legs: int, k_start: int, k_arr: int, k_hubs: tuple,
         return False
     if k_buf < SAFE_WAIT_MIN and p_buf > k_buf:
         return False
-    # WHY: city_loop 与 loopback 剪枝依赖已访问站/离城集合；仅当优胜分支 k 禁用集是 p 的子集时，
-    # k 才能合法扩展出 p 的所有后续后缀，保证开启支配剪枝后零漏解。
+    # WHY: city_loop/loopback 依赖已访问站/离城集合，repeat_train 依赖已用车次/车次码集合。
+    # 优胜分支 k 的每一维禁用集都必须是 p 的子集，k 才能合法扩展出 p 的所有后续后缀。
+    # 任一维缺失则不据此剪除（保守），保证开启支配剪枝后零漏解。
     if k_passed is not None and p_passed is not None and not (k_passed <= p_passed):
         return False
     if k_closed is not None and p_closed is not None and not (k_closed <= p_closed):
         return False
+    if k_used_trains is not None and p_used_trains is not None and not (k_used_trains <= p_used_trains):
+        return False
+    if k_used_codes is not None and p_used_codes is not None and not (k_used_codes <= p_used_codes):
+        return False
     if k_cost is not None and p_cost is not None:
         if k_cost > p_cost + 1e-6:
             return False
-    elif k_tier > p_tier:
+    elif k_cost is None and p_cost is None:
+        # 双方价格均未知：退化为车型保守分级
+        if k_tier > p_tier:
+            return False
+    else:
+        # 仅一方价格未知：无法证明 k 更便宜，保守不剪除，避免误删已知低价的 p 方案
         return False
     return True
 
@@ -3258,6 +3272,8 @@ def _search_multi(services, fkeys, tkeys, base_min, min_wait, max_wait, max_legs
                         1, s["start"], s["arr"], (), 0, 999999, s_cost, s["tier"],
                         k["passed"], k["closed_cities"], s["passed"], s["closed_cities"],
                         k_not_running=k["not_running"], p_not_running=s["not_running"],
+                        k_used_trains=k["used_trains"], k_used_codes=k["used_codes"],
+                        p_used_trains=s["used_trains"], p_used_codes=s["used_codes"],
                     )
                     for k in kept
                 ):
@@ -3648,6 +3664,8 @@ def _search_multi(services, fkeys, tkeys, base_min, min_wait, max_wait, max_legs
                                 s["same_cnt"], s["min_buf"], s_cost, s["tier"],
                                 k["passed"], k["closed_cities"], s["passed"], s["closed_cities"],
                                 k_not_running=k["not_running"], p_not_running=s["not_running"],
+                                k_used_trains=k["used_trains"], k_used_codes=k["used_codes"],
+                                p_used_trains=s["used_trains"], p_used_codes=s["used_codes"],
                             )
                             for k in kept
                         ):
