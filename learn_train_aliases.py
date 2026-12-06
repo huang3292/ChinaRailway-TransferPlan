@@ -16,7 +16,7 @@ import argparse
 import json
 import sys
 
-from app import train_alias
+from app import db, train_alias
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -26,6 +26,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--json", action="store_true", help="输出 JSON")
     args = p.parse_args(argv)
 
+    # WHY: 旧库/空库可能还没建 train_code_aliases 表；先跑迁移，避免裸 OperationalError
+    db.init_db()
     res = train_alias.learn(dry_run=not args.apply, limit=args.limit)
     if args.json:
         print(json.dumps(res, ensure_ascii=False, indent=2))

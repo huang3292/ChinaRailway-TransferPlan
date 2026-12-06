@@ -6044,6 +6044,40 @@ class TestRenumberingAndLegacyCompat(TempDBTestCase):
         res_full = train_alias.learn(dry_run=True, limit=20000)
         self.assertEqual(res_full["proposal_count"], 0)
 
+    def test_learn_uniqueness_groups_by_physical_train_no(self):
+        """唯一性聚合必须按物理身份（train_no）分组，而不是 (train_no, code)。
+
+        同一 train_no 跨日期快照的车次码会变（调图改码）：按码分组会把
+        “一个物理车对多个对侧身份”拆成多个假 1:1 写进映射表，进而误剪真实方案。
+        """
+        from app import train_alias
+
+        self._station("B1", "乙站", "乙市")
+        # 同一物理车 99000T200000：11-14 快照记 T2000（10:00 过乙站），11-21 快照记 V2000（11:00 过乙站）
+        # （train_stops 的 UNIQUE 是 (train_no, train_date, station_no)，跨日期允许同站两行，故用原生 SQL）
+        with db.tx() as conn:
+            conn.executemany(
+                """INSERT INTO train_stops(train_no,station_train_code,train_date,station_no,
+                     station_name,telecode,arrive_time,start_time,enabled)
+                   VALUES(?,?,?,?,?,?,?,?,1)""",
+                [("99000T200000", "T2000", "2026-11-14", 1, "甲站", "A1", "----", "08:00"),
+                 ("99000T200000", "T2000", "2026-11-14", 2, "乙站", "B1", "10:00", "10:10"),
+                 ("99000T200000", "T2000", "2026-11-14", 3, "丙站", "C1", "12:00", "----"),
+                 ("99000T200000", "V2000", "2026-11-21", 1, "甲站", "A1", "----", "09:00"),
+                 ("99000T200000", "V2000", "2026-11-21", 2, "乙站", "B1", "11:00", "11:10"),
+                 ("99000T200000", "V2000", "2026-11-21", 3, "丙站", "C1", "13:00", "----")])
+        transfer.invalidate_cache()
+        # 两趟大屏车分别按时刻命中同一个物理车（的不同码快照）
+        self._screen([
+            ("B1", "乙站", "K300", "27000K300000", 2, "10:00", "10:10", "甲站", "A1", "丙站", "C1"),
+            ("B1", "乙站", "K100", "27000K100000", 2, "11:00", "11:10", "甲站", "A1", "丙站", "C1"),
+        ])
+        res = train_alias.learn(dry_run=True)
+        self.assertEqual(res["proposal_count"], 0,
+                         "同一物理车命中两个对侧身份 = 多对一，必须判歧义，"
+                         "不得拆成 (K300→T2000) 与 (K100→V2000) 两条假 1:1")
+        self.assertGreaterEqual(res["ambiguous"], 2)
+
     def test_geo_is_experimental_and_gated_off_by_default(self):
         from app import main as main_mod
         import inspect

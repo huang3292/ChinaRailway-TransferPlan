@@ -539,8 +539,11 @@ def _resolve_live_ticket(
             if strict:
                 if dep_hm and arr_hm:
                     exact_tm = [c for c in strict if c[4] == dep_hm and c[5] == arr_hm]
-                    if exact_tm:
-                        return exact_tm[-1]
+                    # WHY 唯一性纪律与其余各层一致：同 OD 同日期同分同刻的多条记录来自**不同
+                    # train_no**（tickets 的 UNIQUE 排除了同行重复），随手取 [-1] 会把别的车
+                    # 的席别余票挂到本方案；多条时跳过，宁可留空也不串车。
+                    if len(exact_tm) == 1:
+                        return exact_tm[0]
                 # WHY: 同数字段可能对应多趟真实车次（如 K8278/V4278 与另一趟同号车）。
                 # 时刻对不上且候选不唯一时若随手取最后一条，会把别的车次的席别余票挂到本方案上；
                 # 此时跳过该数字段（继续尝试其他数字段/时刻兜底），宁可留空也不串车。
@@ -567,8 +570,9 @@ def _resolve_live_ticket(
                 fam = parsers.train_class_family(cd, is_emu=is_emu)
                 if fam:
                     same_fam = [c for c in cands if _fam_of(c[1], c[0], style_map) == fam]
-                    if same_fam:
-                        return same_fam[-1]
+                    # WHY 同上：多条同族同刻候选 = 不同物理车，取 [-1] 会串车，必须唯一才认
+                    if len(same_fam) == 1:
+                        return same_fam[0]
                 bridged = [
                     c for c in cands
                     if parsers.bridge_compatible(cd, is_emu, c[1] or parsers.train_no_root_code(c[0]),
@@ -599,6 +603,13 @@ def _enrich(leg: dict, train_no: str, fno, tno, ftc, ttc, dep_date: str,
         leg["from_station_no"] = fno_s
         leg["to_station_no"] = tno_s
         p_items, p_date, p_stale = _pick_price_rec(prices.get((train_no, fno_s, tno_s)), dep_date)
+        if not p_items:
+            # WHY: 改号后同一物理车的票价可能按另一身份（新/旧 train_no）入库；
+            # 判重认映射、余票认映射，票价也必须跟上一致，否则方案里一段有价一段只有估算。
+            # 这里只做正向（old→new）重试：反向需要反查索引，且常见数据形态是票价随旧批次入库。
+            alt_no = _alias_snapshot()["train_no"].get(train_no)
+            if alt_no and alt_no != train_no:
+                p_items, p_date, p_stale = _pick_price_rec(prices.get((alt_no, fno_s, tno_s)), dep_date)
         if p_items:
             leg["prices"] = p_items
             if p_date:
@@ -1695,11 +1706,15 @@ def _search_screen(trains, fkeys, tkeys, day_min, query_date, min_wait, max_wait
                             continue
                         b_code = bs.get("code") or b["code"]
                         b_cu = (b_code or "").strip().upper()
-                        # 判重三条证据：同一 train_no、原值/ZNV-ZTK 同码、或**已确认的改号映射**
+                        # 判重证据：同一 train_no、原值/ZNV-ZTK 同码、或**已确认的改号映射**。
+                        # WHY 正反两个方向都查：链式改号（K111→V111→W111）下映射表是非对称的，
+                        # 只查一个方向会漏剪（第一程=新身份、第二程=旧身份 的同车方案会存活）。
                         if (bn[0] == tn[0]
                                 or (a_codes and (a_codes & _train_codes(b_code, is_emu=parsers.is_emu_style(style_map.get(bn[0])))))
                                 or (a_alias_no and bn[0] == a_alias_no)
-                                or (a_alias_code and b_cu == a_alias_code)):
+                                or (a_alias_code and b_cu == a_alias_code)
+                                or (alias_no.get(bn[0]) == tn[0])
+                                or (b_cu and alias_code.get(b_cu) == (a_code or "").strip().upper())):
                             _add_prune(prune_stats, "repeat_train")
                             continue
                         # 注：n 由 (x+1439)//1440 取上整，n<0 只是抵消停站自带的跨天偏移
@@ -1918,7 +1933,13 @@ def _complete_screen_from_tt(screen: dict, tt: list) -> None:
             s_code = (t.get("code") or "").strip().upper()
             alt = alias_code.get(s_code) if s_code else None
             if alt:
-                src = by_route.get((alt, t.get("start_name"), t.get("end_name"))) or by_code.get(alt)
+                src = by_route.get((alt, t.get("start_name"), t.get("end_name")))
+                # WHY by_code 桶只有“停站最多者胜”一个规则，同码可能是另一趟/另一向的车；
+                # 与下方 fam_route 兜底同一纪律：必须过时刻指纹才允许贴停站表。
+                if src is None:
+                    c = by_code.get(alt)
+                    if c is not None and _tt_matches_screen(c, t):
+                        src = c
             if src is None and s_code:
                 for cand in by_fam_route.get((parsers.bridge_group(s_code), t.get("start_name"),
                                               t.get("end_name")), ()):
@@ -2235,11 +2256,14 @@ def _search_timetable(trains, fkeys, tkeys, base, min_wait, max_wait, prices, se
                     for B, k, b_all_to, _b_to_set in cand_bs:
                         b_codes, b_keys, _b_canons, b_cities = meta_cache[B.train_no]
                         # 判重同 _search_screen：同一 train_no、原值/ZNV-ZTK 同码，或已确认的改号映射
+                        # （正反两个方向都查，理由见 _search_screen 同段注释）
                         b_cu = (B.code or "").strip().upper()
                         if (B.train_no == A.train_no
                                 or (a_codes and (a_codes & b_codes))
                                 or (alias_no.get(B.train_no) == A.train_no)
-                                or (a_cu and alias_code.get(b_cu) == a_cu)):
+                                or (a_cu and alias_code.get(b_cu) == a_cu)
+                                or (alias_no.get(A.train_no) == B.train_no)
+                                or (a_cu and alias_code.get(a_cu) == b_cu)):
                             _add_prune(prune_stats, "repeat_train")
                             continue
                         b_to = [m for m in b_all_to if m > k]

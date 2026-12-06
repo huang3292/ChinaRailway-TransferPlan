@@ -1482,10 +1482,10 @@ def list_train_aliases(limit: int = 500) -> list[dict]:
 def save_train_alias(old_train_no: str, old_code: str, new_train_no: str, new_code: str,
                      source: str = "manual", confidence: float = 1.0, note: str = "") -> dict:
     """登记一条改号映射。old/new 任一端的 train_no 可以留空（只按车次号对齐）。"""
-    o_no = str(old_train_no or "").strip().upper()
-    o_code = str(old_code or "").strip().upper()
-    n_no = str(new_train_no or "").strip().upper()
-    n_code = str(new_code or "").strip().upper()
+    o_no = str(old_train_no or "").strip().upper()[:64]
+    o_code = str(old_code or "").strip().upper()[:64]
+    n_no = str(new_train_no or "").strip().upper()[:64]
+    n_code = str(new_code or "").strip().upper()[:64]
     if not (o_code or o_no) or not (n_code or n_no):
         raise ValueError("改号映射的旧、新两端至少要各有一个车次号或 train_no")
     if o_no == n_no and o_code == n_code:
@@ -1494,6 +1494,10 @@ def save_train_alias(old_train_no: str, old_code: str, new_train_no: str, new_co
     if src not in ("manual", "auto"):
         raise ValueError("source 必须为 manual 或 auto")
     conf = float(confidence if confidence is not None else 1.0)
+    # WHY: NaN 与任何比较都为 False，会绕过下面的钳制；sqlite3 还会把 NaN 绑定为 NULL
+    # 撞 NOT NULL 约束（IntegrityError 而非干净的 ValueError），必须显式拦截。
+    if not math.isfinite(conf):
+        raise ValueError("confidence 必须是有限数值")
     conf = 0.0 if conf < 0 else (1.0 if conf > 1 else conf)
     now_str = cn_now().isoformat(timespec="seconds")
     with _write_lock, tx(bump=True) as conn:
@@ -1521,6 +1525,41 @@ def delete_train_alias(alias_id: int) -> bool:
         return conn.execute("DELETE FROM train_code_aliases WHERE id=?", (alias_id,)).rowcount > 0
 
 
+def save_train_aliases_many(entries: list[dict]) -> int:
+    """批量登记改号映射：单个事务 + 只 bump 一次版本。
+
+    WHY: 逐条 save_train_alias 会产生 N 次提交与 N 次数据版本 bump，搜索端的内存缓存
+    会被反复作废重建；且别名索引的多次读之间能看到中间状态（撕裂窗口）。
+    整批原子可见后，搜索端要么看到旧映射、要么看到全部新映射。
+    """
+    if not entries:
+        return 0
+    now_str = cn_now().isoformat(timespec="seconds")
+    saved = 0
+    with _write_lock, tx(bump=True) as conn:
+        for e in entries:
+            try:
+                conn.execute(
+                    """INSERT INTO train_code_aliases(old_train_no, old_code, new_train_no, new_code,
+                           source, confidence, note, created_at, updated_at)
+                       VALUES(?,?,?,?,?,?,?,?,?)
+                       ON CONFLICT(old_train_no, old_code, new_train_no, new_code) DO UPDATE SET
+                         source=excluded.source, confidence=excluded.confidence,
+                         note=excluded.note, updated_at=excluded.updated_at""",
+                    ((e.get("old_train_no") or "").strip().upper()[:64],
+                     (e.get("old_code") or "").strip().upper()[:64],
+                     (e.get("new_train_no") or "").strip().upper()[:64],
+                     (e.get("new_code") or "").strip().upper()[:64],
+                     e.get("source") or "manual",
+                     e.get("confidence", 1.0),
+                     (e.get("note") or "").strip()[:200], now_str, now_str),
+                )
+                saved += 1
+            except Exception:
+                continue
+    return saved
+
+
 def train_alias_map() -> dict[str, dict[str, str]]:
     """构建可用于查找的别名索引（严格 1:1，一对多/多对一的任一侧都不参与自动关联）。
 
@@ -1531,8 +1570,10 @@ def train_alias_map() -> dict[str, dict[str, str]]:
     """
     def _buckets(key_col: str, val_col: str) -> dict[str, set[str]]:
         buckets: dict[str, set[str]] = {}
+        # WHY UPPER 归一：UNIQUE 约束区分大小写，第三方直接写库可能落进 'd1234' 与 'D1234'
+        # 两行；不归一会被误判成歧义（一对多），已登记的映射静默失效。
         for r in rows(
-            f"""SELECT {key_col} AS k, {val_col} AS v FROM train_code_aliases
+            f"""SELECT UPPER({key_col}) AS k, UPPER({val_col}) AS v FROM train_code_aliases
                 WHERE {key_col} <> '' AND {val_col} <> ''"""
         ):
             buckets.setdefault(r["k"], set()).add(r["v"])

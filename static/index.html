@@ -1157,7 +1157,7 @@ button.drawer-btn .cnt{display:inline-block;background:var(--blue);color:#fff;bo
     </div>
     <div class="row" style="margin-top:10px">
       <div style="flex:0 0 auto"><button class="btn sec" id="ta-learn">扫描可自动识别的映射（预览）</button></div>
-      <div style="flex:0 0 auto"><button class="btn" id="ta-apply" disabled>写入预览结果</button></div>
+      <div style="flex:0 0 auto"><button class="btn" id="ta-apply" disabled>重新扫描并写入</button></div>
     </div>
     <div class="msg" id="ta-msg"></div>
     <div class="row" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border-light)">
@@ -6072,7 +6072,11 @@ function renderAliasList(d){
     <th>新 train_no</th><th>来源</th><th>置信度</th><th>备注</th><th></th></tr></thead><tbody>${rows}</tbody></table>`;
   box.querySelectorAll('[data-del-alias]').forEach(b=>{
     b.onclick=async()=>{
-      try{await api('/api/train_aliases/'+b.dataset.delAlias,{method:'DELETE'});await loadAliases();msg('ta-msg','已删除',true);}
+      try{
+        const r=await api('/api/train_aliases/'+b.dataset.delAlias,{method:'DELETE'});
+        await loadAliases();
+        r&&r.deleted?msg('ta-msg','已删除',true):msg('ta-msg','记录不存在或已被删除',false);
+      }
       catch(e){msg('ta-msg',e.message,false);}
     };
   });
@@ -6083,10 +6087,11 @@ async function loadAliases(){
 if($('ta-learn')){
   $('ta-learn').onclick=async()=>{
     $('ta-learn').disabled=true;
+    $('ta-apply').disabled=true;
     try{
       taPreview=await api('/api/train_aliases/learn?dry_run=true&limit=2000',{method:'POST'});
       const n=taPreview.proposal_count||0;
-      msg('ta-msg',n?`发现 ${n} 条 1:1 候选（歧义跳过 ${taPreview.ambiguous} 条）。确认后点「写入预览结果」。`
+      msg('ta-msg',n?`发现 ${n} 条 1:1 候选（歧义跳过 ${taPreview.ambiguous} 条）。确认后点「重新扫描并写入」。`
                     :'没有找到可自动确认的映射（可能是数据里没有同站同刻的双编号记录，或存在歧义）。',!!n);
       $('ta-apply').disabled=!n;
     }catch(e){msg('ta-msg',e.message,false);}
@@ -6097,11 +6102,14 @@ if($('ta-apply')){
   $('ta-apply').onclick=async()=>{
     $('ta-apply').disabled=true;
     try{
+      // WHY: 服务端是“重新全量学习并写入”而非提交 taPreview 快照——预览与写入之间数据
+      // 可能变化，按钮文案与提示已按此语义说明。
       const r=await api('/api/train_aliases/learn?dry_run=false&limit=2000',{method:'POST'});
-      msg('ta-msg',`已写入 ${r.saved} 条自动映射`,true);
+      msg('ta-msg',`已重新扫描并写入 ${r.saved} 条自动映射`,true);
       taPreview=null;
       await loadAliases();
     }catch(e){msg('ta-msg',e.message,false);}
+    finally{$('ta-apply').disabled=!(taPreview&&(taPreview.proposal_count||0));}
   };
 }
 if($('ta-add')){

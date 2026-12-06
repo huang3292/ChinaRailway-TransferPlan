@@ -14,11 +14,12 @@ from . import db
 
 # 大屏行与时刻表停站按“同站 + 同到发时刻 + 不同 train_no”对齐。
 # 时刻用 GLOB 限定为 HH:MM，排除 '----'（始发/终到站未给时刻）与空串。
+# hits 按物理站点去重：同一 train_no 跨日期的重复快照行不该虚增置信度。
 _JOIN_SQL = """
 SELECT s.train_no AS s_no, s.station_train_code AS s_code,
        s.start_station_name AS s_start, s.end_station_name AS s_end,
        t.train_no AS t_no, t.station_train_code AS t_code,
-       COUNT(*) AS hits
+       COUNT(DISTINCT s.station_telecode || '|' || s.arrive_time) AS hits
 FROM station_trains s
 JOIN train_stops t
   ON t.telecode = s.station_telecode
@@ -44,10 +45,12 @@ ORDER BY train_no, station_no, train_date DESC
 
 # WHY: 唯一性判定不能用 LIMIT 截断后的窗口——超过窗口的冲突证据（hits 更少、排序靠后）
 # 会让窗口内看起来“双向唯一”，把假 1:1 写进映射表，进而误剪真实方案。
-# 两个聚合查询在**全量**连接上按 (train_no, 车次码) 统计对侧去重数，作为唯一性的权威依据。
+# 两个聚合查询在**全量**连接上统计对侧**物理身份**（train_no）的去重数，作为唯一性的权威依据。
+# WHY 按 train_no 而非 (train_no, code) 分组：同一物理车次跨日期快照的 station_train_code
+# 可能变化（调图改码），按码分组会把“一个身份对多个对侧身份”拆成多个假 1:1。
 _UNIQ_CNT_S = """
-SELECT s.train_no AS no, s.station_train_code AS code,
-       COUNT(DISTINCT t.train_no || '|' || COALESCE(t.station_train_code,'')) AS cnt
+SELECT s.train_no AS no,
+       COUNT(DISTINCT t.train_no) AS cnt
 FROM station_trains s
 JOIN train_stops t
   ON t.telecode = s.station_telecode
@@ -58,12 +61,12 @@ WHERE COALESCE(s.train_no, '') <> ''
   AND COALESCE(t.train_no, '') <> ''
   AND s.arrive_time GLOB '[0-2][0-9]:[0-5][0-9]'
   AND s.start_time GLOB '[0-2][0-9]:[0-5][0-9]'
-GROUP BY s.train_no, s.station_train_code
+GROUP BY s.train_no
 """
 
 _UNIQ_CNT_T = """
-SELECT t.train_no AS no, t.station_train_code AS code,
-       COUNT(DISTINCT s.train_no || '|' || COALESCE(s.station_train_code,'')) AS cnt
+SELECT t.train_no AS no,
+       COUNT(DISTINCT s.train_no) AS cnt
 FROM station_trains s
 JOIN train_stops t
   ON t.telecode = s.station_telecode
@@ -74,7 +77,7 @@ WHERE COALESCE(s.train_no, '') <> ''
   AND COALESCE(t.train_no, '') <> ''
   AND s.arrive_time GLOB '[0-2][0-9]:[0-5][0-9]'
   AND s.start_time GLOB '[0-2][0-9]:[0-5][0-9]'
-GROUP BY t.train_no, t.station_train_code
+GROUP BY t.train_no
 """
 
 
@@ -146,16 +149,16 @@ def learn(dry_run: bool = True, limit: int = 2000) -> dict:
         b = (p["new_train_no"], p["new_code"])
         a2b.setdefault(a, set()).add(b)
         b2a.setdefault(b, set()).add(a)
-    cnt_s = {(r["no"], (r["code"] or "").strip().upper()): int(r["cnt"] or 0)
-             for r in db.rows(_UNIQ_CNT_S)}
-    cnt_t = {(r["no"], (r["code"] or "").strip().upper()): int(r["cnt"] or 0)
-             for r in db.rows(_UNIQ_CNT_T)}
+    cnt_s = {r["no"]: int(r["cnt"] or 0) for r in db.rows(_UNIQ_CNT_S)}
+    cnt_t = {r["no"]: int(r["cnt"] or 0) for r in db.rows(_UNIQ_CNT_T)}
     unique, ambiguous = [], 0
     seen: set[tuple] = set()
     for p in pairs:
         a = (p["old_train_no"], p["old_code"])
         b = (p["new_train_no"], p["new_code"])
-        if len(a2b[a]) != 1 or len(b2a[b]) != 1 or cnt_s.get(a, 1) != 1 or cnt_t.get(b, 1) != 1:
+        # 物理身份 = train_no：按 train_no 统计的对侧去重数必须为 1（见 _UNIQ_CNT_* 注释）
+        if (len(a2b[a]) != 1 or len(b2a[b]) != 1
+                or cnt_s.get(p["old_train_no"], 1) != 1 or cnt_t.get(p["new_train_no"], 1) != 1):
             ambiguous += 1
             continue
         if (a, b) in seen:
@@ -164,16 +167,19 @@ def learn(dry_run: bool = True, limit: int = 2000) -> dict:
         unique.append(p)
 
     saved = 0
-    if not dry_run:
-        for p in unique:
-            conf = min(0.99, 0.6 + 0.1 * min(p["hits"], 4))
-            try:
-                db.save_train_alias(p["old_train_no"], p["old_code"], p["new_train_no"],
-                                    p["new_code"], source="auto", confidence=conf,
-                                    note=f"auto: 同站到发时刻一致 x{p['hits']}")
-                saved += 1
-            except Exception:
-                continue
+    if not dry_run and unique:
+        # WHY 批量单事务：逐条 save_train_alias 会 N 次提交 + N 次版本 bump（搜索缓存反复失效），
+        # 且别名索引的多次读之间能看到中间状态；整批原子可见后不会撕裂。
+        saved = db.save_train_aliases_many([
+            {
+                "old_train_no": p["old_train_no"], "old_code": p["old_code"],
+                "new_train_no": p["new_train_no"], "new_code": p["new_code"],
+                "source": "auto",
+                "confidence": min(0.99, 0.6 + 0.1 * min(p["hits"], 4)),
+                "note": f"auto: 同站到发时刻一致 x{p['hits']}",
+            }
+            for p in unique
+        ])
 
     return {
         "dry_run": bool(dry_run),
