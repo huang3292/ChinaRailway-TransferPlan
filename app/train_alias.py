@@ -42,6 +42,41 @@ WHERE train_no IN ({ph})
 ORDER BY train_no, station_no, train_date DESC
 """
 
+# WHY: 唯一性判定不能用 LIMIT 截断后的窗口——超过窗口的冲突证据（hits 更少、排序靠后）
+# 会让窗口内看起来“双向唯一”，把假 1:1 写进映射表，进而误剪真实方案。
+# 两个聚合查询在**全量**连接上按 (train_no, 车次码) 统计对侧去重数，作为唯一性的权威依据。
+_UNIQ_CNT_S = """
+SELECT s.train_no AS no, s.station_train_code AS code,
+       COUNT(DISTINCT t.train_no || '|' || COALESCE(t.station_train_code,'')) AS cnt
+FROM station_trains s
+JOIN train_stops t
+  ON t.telecode = s.station_telecode
+ AND t.arrive_time = s.arrive_time
+ AND t.start_time = s.start_time
+ AND t.train_no <> s.train_no
+WHERE COALESCE(s.train_no, '') <> ''
+  AND COALESCE(t.train_no, '') <> ''
+  AND s.arrive_time GLOB '[0-2][0-9]:[0-5][0-9]'
+  AND s.start_time GLOB '[0-2][0-9]:[0-5][0-9]'
+GROUP BY s.train_no, s.station_train_code
+"""
+
+_UNIQ_CNT_T = """
+SELECT t.train_no AS no, t.station_train_code AS code,
+       COUNT(DISTINCT s.train_no || '|' || COALESCE(s.station_train_code,'')) AS cnt
+FROM station_trains s
+JOIN train_stops t
+  ON t.telecode = s.station_telecode
+ AND t.arrive_time = s.arrive_time
+ AND t.start_time = s.start_time
+ AND t.train_no <> s.train_no
+WHERE COALESCE(s.train_no, '') <> ''
+  AND COALESCE(t.train_no, '') <> ''
+  AND s.arrive_time GLOB '[0-2][0-9]:[0-5][0-9]'
+  AND s.start_time GLOB '[0-2][0-9]:[0-5][0-9]'
+GROUP BY t.train_no, t.station_train_code
+"""
+
 
 def _routes(train_nos: list[str]) -> dict[str, tuple[str, str, str]]:
     """返回 {train_no: (始发站名, 终到站名, 该车次最后一次抓取用的车次号)}。"""
@@ -103,7 +138,7 @@ def learn(dry_run: bool = True, limit: int = 2000) -> dict:
             "hits": int(r["hits"] or 0),
         })
 
-    # 双向唯一：同一旧身份只能对应一个新身份，反之亦然
+    # 双向唯一：同一旧身份只能对应一个新身份，反之亦然（以全量聚合为准，见 _UNIQ_CNT_*）
     a2b: dict[tuple, set] = {}
     b2a: dict[tuple, set] = {}
     for p in pairs:
@@ -111,12 +146,16 @@ def learn(dry_run: bool = True, limit: int = 2000) -> dict:
         b = (p["new_train_no"], p["new_code"])
         a2b.setdefault(a, set()).add(b)
         b2a.setdefault(b, set()).add(a)
+    cnt_s = {(r["no"], (r["code"] or "").strip().upper()): int(r["cnt"] or 0)
+             for r in db.rows(_UNIQ_CNT_S)}
+    cnt_t = {(r["no"], (r["code"] or "").strip().upper()): int(r["cnt"] or 0)
+             for r in db.rows(_UNIQ_CNT_T)}
     unique, ambiguous = [], 0
     seen: set[tuple] = set()
     for p in pairs:
         a = (p["old_train_no"], p["old_code"])
         b = (p["new_train_no"], p["new_code"])
-        if len(a2b[a]) != 1 or len(b2a[b]) != 1:
+        if len(a2b[a]) != 1 or len(b2a[b]) != 1 or cnt_s.get(a, 1) != 1 or cnt_t.get(b, 1) != 1:
             ambiguous += 1
             continue
         if (a, b) in seen:

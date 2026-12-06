@@ -1508,33 +1508,41 @@ def delete_train_alias(alias_id: int) -> bool:
 
 
 def train_alias_map() -> dict[str, dict[str, str]]:
-    """构建可用于查找的别名索引（双向、只保留 1:1，避免歧义映射串车）。
+    """构建可用于查找的别名索引（严格 1:1，一对多/多对一的任一侧都不参与自动关联）。
 
     WHY: 一对多（同一旧车次被拆成两趟）或多对一（两趟旧车次合并）都属于“不确定”的情形，
     自动解析时一律不用；这些映射仍保留在表里供人工排查，只是不参与自动关联。
+    判重属于“会删方案”的剪枝，必须两侧都唯一才认——否则“旧号歧义、反向看似唯一”的
+    映射会把 D1234 与 T1234/T1235 中的某一趟误当成同一趟车剪掉。
     """
-    def _one_way(key_col: str, val_col: str, where: str = "") -> dict[str, str]:
+    def _buckets(key_col: str, val_col: str) -> dict[str, set[str]]:
         buckets: dict[str, set[str]] = {}
         for r in rows(
             f"""SELECT {key_col} AS k, {val_col} AS v FROM train_code_aliases
-                WHERE {key_col} <> '' AND {val_col} <> '' {where}"""
+                WHERE {key_col} <> '' AND {val_col} <> ''"""
         ):
             buckets.setdefault(r["k"], set()).add(r["v"])
-        return {k: next(iter(v)) for k, v in buckets.items() if len(v) == 1}
+        return buckets
 
-    fwd_code = _one_way("old_code", "new_code")
-    rev_code = _one_way("new_code", "old_code")
-    fwd_no = _one_way("old_train_no", "new_train_no")
-    rev_no = _one_way("new_train_no", "old_train_no")
-    # 双向合并：同一 key 在两个方向上指向不同值时视为歧义，直接剔除。
-    code: dict[str, str] = {}
-    for k in set(fwd_code) | set(rev_code):
-        vals = {v for v in (fwd_code.get(k), rev_code.get(k)) if v}
-        if len(vals) == 1:
-            code[k] = next(iter(vals))
-    no: dict[str, str] = {}
-    for k in set(fwd_no) | set(rev_no):
-        vals = {v for v in (fwd_no.get(k), rev_no.get(k)) if v}
-        if len(vals) == 1:
-            no[k] = next(iter(vals))
-    return {"code": code, "train_no": no}
+    fwd_code, rev_code = _buckets("old_code", "new_code"), _buckets("new_code", "old_code")
+    fwd_no, rev_no = _buckets("old_train_no", "new_train_no"), _buckets("new_train_no", "old_train_no")
+
+    def _merge(fwd: dict[str, set[str]], rev: dict[str, set[str]]) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for k in set(fwd) | set(rev):
+            f, r = fwd.get(k, set()), rev.get(k, set())
+            if len(f) == 1 and not r:
+                v = next(iter(f))
+                # WHY: 还要求 v 在反向也不是“多对一”汇入的，否则 k→v 虽然单侧唯一，
+                # v 的身份仍是歧义的（多个旧号合并），不能参与判重/自动解析。
+                if len(rev.get(v, set())) <= 1:
+                    out[k] = v
+            elif len(r) == 1 and not f:
+                v = next(iter(r))
+                if len(fwd.get(v, set())) <= 1:
+                    out[k] = v
+            elif len(f) == 1 and len(r) == 1 and next(iter(f)) == next(iter(r)):
+                out[k] = next(iter(f))
+        return out
+
+    return {"code": _merge(fwd_code, rev_code), "train_no": _merge(fwd_no, rev_no)}

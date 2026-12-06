@@ -5803,6 +5803,18 @@ class TestRenumberingAndLegacyCompat(TempDBTestCase):
         self.assertIsNone(
             transfer._resolve_live_ticket("27000D123400", "D1234", "XMS", "SHH", "2026-11-21",
                                           "10:00", "12:00", aux, style_map={}))
+        # 旧号歧义后，反向单侧看似唯一的映射也不得进入索引（否则判重会误剪真实方案）
+        mp_amb = db.train_alias_map()
+        self.assertIsNone(mp_amb["code"].get("K8899"), "旧号歧义后其全部映射都要退出索引")
+        self.assertIsNone(mp_amb["code"].get("T5555"), "反向单侧也不得泄漏进索引")
+
+        # 对照：歧义解除（删掉一条）后，双向 1:1 立即恢复
+        rows_now = db.list_train_aliases()
+        db.delete_train_alias(next(r["id"] for r in rows_now if r["new_code"] == "T5555"))
+        transfer.invalidate_cache()
+        mp_ok = db.train_alias_map()
+        self.assertEqual(mp_ok["code"].get("D1234"), "K8899")
+        self.assertEqual(mp_ok["code"].get("K8899"), "D1234")
 
     def test_repeat_train_prunes_same_physical_train_under_two_codes(self):
         for tc, nm in (("A1", "甲站"), ("B1", "乙站"), ("C1", "丙站")):
@@ -5991,6 +6003,46 @@ class TestRenumberingAndLegacyCompat(TempDBTestCase):
         self.assertGreaterEqual(amb["ambiguous"], 1)
 
     # ---------------- 实验性地理开关 ----------------
+
+    def test_learn_uniqueness_ignores_limit_window(self):
+        """唯一性判定必须看全量证据：窗口外的冲突对侧（hits 更低、被 limit 排除）同样算歧义。"""
+        from app import train_alias
+
+        self._station("A1", "甲站", "甲市")
+        self._station("B1", "乙站", "乙市")
+        self._station("C1", "丙站", "丙市")
+        # 目标对：D2000 的大屏记录与 T2000 在乙/丙两站吻合（hits=2）
+        self._screen([
+            ("B1", "乙站", "D2000", "27000D200000", 2, "10:00", "10:10", "甲站", "A1", "丁站", "D1"),
+            ("C1", "丙站", "D2000", "27000D200000", 3, "12:00", "12:10", "甲站", "A1", "丁站", "D1"),
+        ])
+        self._stops([
+            ("99000T200000", "T2000", 1, "甲站", "A1", "----", "08:00"),
+            ("99000T200000", "T2000", 2, "乙站", "B1", "10:00", "10:10"),
+            ("99000T200000", "T2000", 3, "丙站", "C1", "12:00", "12:10"),
+            ("99000T200000", "T2000", 4, "丁站", "D1", "14:00", "----"),
+            # 冲突对侧：T2001 与 D2000 在乙站同刻吻合（hits=1，排序在窗口之外）
+            ("99000T200100", "T2001", 1, "乙站", "B1", "10:00", "10:10"),
+        ])
+        # 9 个填充对（各自独立车次/时刻，hits=2）：把 (D2000,T2000) 顶进 limit=10 的窗口，
+        # 同时把冲突对 (D2000,T2001) 挤到窗口外 —— 旧实现（只在窗口内判唯一）会误写这条假 1:1
+        for i in range(1, 10):
+            hm = f"{i:02d}"
+            self._screen([
+                ("B1", "乙站", f"DF{i}", f"27000DF{i:04d}00", 1, f"{hm}:00", f"{hm}:10", "甲站", "A1", "丁站", "D1"),
+                ("C1", "丙站", f"DF{i}", f"27000DF{i:04d}00", 2, f"{hm}:20", f"{hm}:30", "甲站", "A1", "丁站", "D1"),
+            ])
+            self._stops([
+                (f"99000TF{i:04d}00", f"TF{i}", 1, "乙站", "B1", f"{hm}:00", f"{hm}:10"),
+                (f"99000TF{i:04d}00", f"TF{i}", 2, "丙站", "C1", f"{hm}:20", f"{hm}:30"),
+            ])
+        res = train_alias.learn(dry_run=True, limit=10)
+        self.assertEqual(res["scanned"], 10, "窗口确实截断了连接结果（否则本用例失去意义）")
+        self.assertEqual(res["proposal_count"], 0, "窗口外的冲突证据也必须参与唯一性判定")
+        self.assertGreaterEqual(res["ambiguous"], 1)
+        # 对照：全量扫描时结论一致（歧义），证明不是窗口效应的偶发
+        res_full = train_alias.learn(dry_run=True, limit=20000)
+        self.assertEqual(res_full["proposal_count"], 0)
 
     def test_geo_is_experimental_and_gated_off_by_default(self):
         from app import main as main_mod
