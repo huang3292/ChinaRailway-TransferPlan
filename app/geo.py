@@ -1504,6 +1504,17 @@ class GeoCoordCrawler:
                 try:
                     raw = self._http(ep, data=body, timeout=75)
                     obj = json.loads(raw.decode("utf-8", errors="replace"))
+                    # WHY: Overpass 查询超时/内存不足时仍返回 HTTP 200，body 形如
+                    # {"version":..,"osm3s":{..},"remark":"runtime error: Query timed out"}，
+                    # 且**没有 elements 键**。若直接当空结果返回，调用方会把该切片永久记入
+                    # completed_tiles，--resume 永不重抓，这一片的国铁站与重轨站被静默丢弃。
+                    if not isinstance(obj, dict):
+                        raise RuntimeError(f"Overpass 返回非对象（{type(obj).__name__}）")
+                    remark = obj.get("remark")
+                    if remark:
+                        raise RuntimeError(f"Overpass 返回 remark: {str(remark)[:200]}")
+                    if "elements" not in obj:
+                        raise RuntimeError("Overpass 响应缺少 elements 键")
                     return (obj.get("elements") or []), len(raw)
                 except Exception as exc:
                     last_err = exc

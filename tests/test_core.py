@@ -6357,5 +6357,131 @@ class TestMainDbBackwardCompat(TempDBTestCase):
                          ["用户自己的数据"], "未知来源的第三方表在迁移中必须原样保留")
 
 
+class TestTenthRoundAuditFixes(TempDBTestCase):
+    """第十轮审查修复的回归钉子：爬虫/地理/事务/设施/解析。"""
+
+    def test_json_non_dict_payload_raises_crawl_error(self):
+        """12306 返回 JSON 但顶层不是对象时，必须抛 CrawlError 而非让调用方 AttributeError。"""
+        class FakeResp:
+            status_code = 200
+            text = "ok"
+            headers = {}
+
+            def json(self):
+                return ["unexpected", "list"]
+
+        c = crawler.Crawler()
+        with mock.patch.object(c, "_request", return_value=FakeResp()):
+            with self.assertRaises(crawler.CrawlError) as ctx:
+                c._json("GET", "https://example.invalid/x")
+        self.assertIn("顶层不是对象", str(ctx.exception))
+
+    def test_overpass_remark_is_treated_as_failure(self):
+        """Overpass 超时返回 200 + remark 时必须抛错，否则该切片被永久标记完成、站点静默丢失。"""
+        from app import geo
+
+        body = json.dumps({"version": 0.6, "osm3s": {"timestamp_osm_base": "x"},
+                           "remark": "runtime error: Query timed out"}).encode()
+        g = geo.GeoCoordCrawler(http_fn=lambda *a, **k: body)
+        with self.assertRaises(RuntimeError) as ctx:
+            g._query_overpass_tile((30.0, 110.0, 31.0, 111.0))
+        self.assertIn("remark", str(ctx.exception))
+
+    def test_overpass_missing_elements_key_is_failure(self):
+        """响应里没有 elements 键同样必须报错，不能当空结果。"""
+        from app import geo
+
+        body = json.dumps({"version": 0.6, "osm3s": {}}).encode()
+        g = geo.GeoCoordCrawler(http_fn=lambda *a, **k: body)
+        with self.assertRaises(RuntimeError) as ctx:
+            g._query_overpass_tile((30.0, 110.0, 31.0, 111.0))
+        self.assertIn("elements", str(ctx.exception))
+
+    def test_overpass_empty_elements_is_ok(self):
+        """elements 明确为空列表是合法结果（该切片确实没站），不能误报。"""
+        from app import geo
+
+        body = json.dumps({"version": 0.6, "osm3s": {}, "elements": []}).encode()
+        g = geo.GeoCoordCrawler(http_fn=lambda *a, **k: body)
+        els, nbytes = g._query_overpass_tile((30.0, 110.0, 31.0, 111.0))
+        self.assertEqual(els, [])
+        self.assertEqual(nbytes, len(body))
+
+    def test_tx_rolls_back_ddl_on_keyboard_interrupt(self):
+        """Ctrl-C 打断建表也必须回滚：DDL 默认自动提交，不显式 BEGIN 就留在库里。"""
+        with self.assertRaises(KeyboardInterrupt):
+            with db.tx() as conn:
+                conn.execute("CREATE TABLE kb_probe(v INTEGER)")
+                raise KeyboardInterrupt
+        self.assertEqual(db.rows("SELECT name FROM sqlite_master WHERE name='kb_probe'"), [],
+                         "中断后建表必须被回滚")
+        self.assertEqual(db.rows("SELECT 1 AS ok")[0]["ok"], 1, "连接必须仍可用")
+
+    def test_tx_rolls_back_dml_on_keyboard_interrupt(self):
+        with db._write_lock, db.tx() as conn:
+            conn.execute("CREATE TABLE kb_dml(v INTEGER)")
+        with self.assertRaises(KeyboardInterrupt):
+            with db.tx() as conn:
+                conn.execute("INSERT INTO kb_dml VALUES(1)")
+                raise KeyboardInterrupt
+        self.assertEqual(db.rows("SELECT COUNT(*) c FROM kb_dml")[0]["c"], 0)
+
+    def test_tx_nested_does_not_double_begin(self):
+        """嵌套 tx() 不能重复 BEGIN 报 cannot start a transaction within a transaction。"""
+        with db.tx() as outer:
+            outer.execute("CREATE TABLE kb_nested(v INTEGER)")
+            with db.tx() as inner:
+                inner.execute("INSERT INTO kb_nested VALUES(7)")
+        self.assertEqual(db.rows("SELECT v FROM kb_nested")[0]["v"], 7)
+
+    def test_official_sync_never_overwrites_manual_facility(self):
+        """人工标注的换乘设施状态不得被官方批量同步覆盖。"""
+        with db._write_lock, db.tx() as conn:
+            conn.execute("INSERT INTO stations(name,telecode) VALUES('测试站','TST')")
+        db.set_transfer_facility_manual("TST", "listed", note="人工核对过")
+        db.update_transfer_facilities([{"telecode": "TST", "status": "not_listed"}],
+                                      source="official")
+        row = db.rows("SELECT transfer_facility_status,transfer_facility_source,"
+                      "transfer_facility_note FROM stations WHERE telecode='TST'")[0]
+        self.assertEqual(row["transfer_facility_status"], "listed")
+        self.assertEqual(row["transfer_facility_source"], "manual")
+        self.assertEqual(row["transfer_facility_note"], "人工核对过")
+
+    def test_official_sync_still_updates_unmarked_station(self):
+        """未人工标注的站，官方同步照常生效（保护不能误伤）。"""
+        with db._write_lock, db.tx() as conn:
+            conn.execute("INSERT INTO stations(name,telecode) VALUES('普通站','NRM')")
+        db.update_transfer_facilities([{"telecode": "NRM", "status": "listed"}],
+                                      source="official")
+        row = db.rows("SELECT transfer_facility_status,transfer_facility_source "
+                      "FROM stations WHERE telecode='NRM'")[0]
+        self.assertEqual(row["transfer_facility_status"], "listed")
+        self.assertEqual(row["transfer_facility_source"], "official")
+
+    def test_parse_left_ticket_skips_empty_train_no(self):
+        """train_no 为空必须跳过：它是 tickets 唯一键的一部分，空值会让不同车次互相覆盖。"""
+        fields = [""] * 60
+        fields[parsers.LT["train_no"]] = ""            # 空 train_no
+        fields[parsers.LT["station_train_code"]] = "G1234"
+        fields[parsers.LT["from_station_telecode"]] = "XMS"
+        fields[parsers.LT["to_station_telecode"]] = "PTF"
+        payload = {"data": {"result": ["|".join(fields)]}}
+        self.assertEqual(parsers.parse_left_ticket(payload, {"date": "2026-12-10"}), [],
+                         "空 train_no 的行必须被丢弃")
+
+        fields[parsers.LT["train_no"]] = "240000G1234"  # 正常行
+        ok = parsers.parse_left_ticket({"data": {"result": ["|".join(fields)]}},
+                                       {"date": "2026-12-10"})
+        self.assertEqual(len(ok), 1)
+        self.assertEqual(ok[0]["train_no"], "240000G1234")
+
+    def test_parse_left_ticket_skips_empty_station_train_code(self):
+        fields = [""] * 60
+        fields[parsers.LT["train_no"]] = "240000G1234"
+        fields[parsers.LT["station_train_code"]] = ""   # 空车次号
+        payload = {"data": {"result": ["|".join(fields)]}}
+        self.assertEqual(parsers.parse_left_ticket(payload, {"date": "2026-12-10"}), [])
+
+
 if __name__ == "__main__":
     unittest.main()

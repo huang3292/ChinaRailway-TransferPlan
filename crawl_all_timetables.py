@@ -101,6 +101,10 @@ class Logger:
         line = f"[{ts()}] [ERROR] {msg}"
         with self.log_path.open("a", encoding="utf-8") as f:
             f.write(line + "\n")
+        # WHY: 失败明细必须同时打到终端——长跑数小时的任务里，用户只能看到进度条上的
+        # 「失败 N」计数，具体哪一站、什么原因（风控/维护/字段变更）要另开日志文件才看得到，
+        # 无法即时判断是否需要停机。
+        print(line, file=sys.stderr, flush=True)
 
 
 class ProgressTracker:

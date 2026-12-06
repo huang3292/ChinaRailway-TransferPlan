@@ -467,12 +467,22 @@ def close_conn():
 def tx(bump: bool = True):
     conn = get_conn()
     before = conn.total_changes
+    # WHY: Python sqlite3 默认只在 INSERT/UPDATE/DELETE/REPLACE 前自动 BEGIN，CREATE/ALTER/DROP
+    # 这类 DDL 是直接自动提交的——tx() 名义上是事务，迁移里的建表/加列却完全不受回滚保护，
+    # 中途 Ctrl-C 会留下半迁移状态。这里显式 BEGIN 把 DDL 一并纳入事务；
+    # in_transaction 判断保证嵌套调用 tx() 时不会重复 BEGIN 报
+    # "cannot start a transaction within a transaction"。
+    if not conn.in_transaction:
+        conn.execute("BEGIN")
     try:
         yield conn
         conn.commit()
         if bump and conn.total_changes != before:
             bump_data_version()
-    except Exception:
+    except BaseException:
+        # WHY: 必须用 BaseException 而非 Exception——Ctrl-C / SystemExit 也会打断写入，
+        # 若不回滚，该连接仍持有未提交的写事务，而 _write_lock 已随 with 释放，
+        # 其他线程拿到锁后要等满 timeout 才抛 "database is locked"。
         conn.rollback()
         raise
 
@@ -1240,14 +1250,30 @@ def update_transfer_facilities(items: list[dict], source: str = "official") -> i
     if not payload:
         return 0
     with _write_lock, tx(bump=True) as conn:
-        conn.executemany(
-            """UPDATE stations
-               SET transfer_facility_status=?, transfer_facility_source=?,
-                   transfer_facility_checked_at=?, transfer_facility_note=?
-               WHERE telecode=?""",
-            payload,
-        )
-    return len(payload)
+        if src == "official":
+            # WHY: 人工标注（manual）是人工核对过的结论，官方批量同步不得覆盖它。
+            # 坐标链路已有 coord_status!='verified' 同类保护，设施链路此前缺失，
+            # 跑一次全量同步就会把所有人工标注抹成 listed/not_listed。
+            cur = conn.executemany(
+                """UPDATE stations
+                   SET transfer_facility_status=?, transfer_facility_source=?,
+                       transfer_facility_checked_at=?, transfer_facility_note=?
+                   WHERE telecode=?
+                     AND (transfer_facility_source IS NULL
+                          OR transfer_facility_source != 'manual')""",
+                payload,
+            )
+        else:
+            cur = conn.executemany(
+                """UPDATE stations
+                   SET transfer_facility_status=?, transfer_facility_source=?,
+                       transfer_facility_checked_at=?, transfer_facility_note=?
+                   WHERE telecode=?""",
+                payload,
+            )
+    # 返回实际影响行数：official 路径下被 manual 保护跳过的站不计入，
+    # 否则调用方统计的「已同步 N 站」会把未改动的站也算进去。
+    return cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
 
 
 def set_transfer_facility_manual(telecode: str, status: str, note: str = "") -> dict:

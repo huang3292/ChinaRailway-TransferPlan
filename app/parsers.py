@@ -350,6 +350,11 @@ def parse_left_ticket(payload: dict, ctx: dict | None = None) -> list[dict]:
         f = line.split("|")
         if len(f) < 34:
             continue
+        # WHY: train_no 是 tickets 表唯一键的一部分。字段布局变更导致 f[2] 变空串时，
+        # 空 train_no 会让同一区间不同车次的记录互相 ON CONFLICT DO UPDATE 覆盖，
+        # 票务数据被静默串改。同文件的 parse_left_ticket_prices 已有同类非空校验。
+        if not f[LT["train_no"]].strip() or not f[LT["station_train_code"]].strip():
+            continue
         seats = {code: f[i] for i, code in SEAT_FIELDS.items() if f[i] != ""}
         out.append({
             "train_no": f[LT["train_no"]],

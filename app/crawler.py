@@ -385,7 +385,7 @@ class Crawler:
         resp = self._request(method, url, **kw)
         self._remember_http(method, url, params=kw.get("params"), data=kw.get("data"), resp=resp)
         try:
-            return resp.json()
+            payload = resp.json()
         except ValueError as e:
             # 遇到非 JSON（如登录跳转/维护 HTML）时清除初始化标记，触发上层重初始化
             with self._req_lock:
@@ -395,6 +395,19 @@ class Crawler:
             self._archive_http_error(method, url, params=kw.get("params"), data=kw.get("data"),
                                      error=reason, resp=resp)
             raise CrawlError(reason) from e
+        # WHY: resp.json() 对任意合法 JSON 都成功，接口结构变更/网关异常时可能返回 list 或 str。
+        # 调用方普遍直接 payload.get(...)，若不在此拦住会抛 AttributeError——它既不是 CrawlError
+        # （上层重试/降级全失效），也不会触发风控冷却与原始响应留档，排障时毫无线索。
+        if not isinstance(payload, dict):
+            with self._req_lock:
+                self._inited = False
+            self._note_throttled()
+            reason = (f"{url} 返回 JSON 但顶层不是对象（实际 {type(payload).__name__}），"
+                      f"疑似接口结构变更{_maint_hint()}")
+            self._archive_http_error(method, url, params=kw.get("params"), data=kw.get("data"),
+                                     error=reason, resp=resp)
+            raise CrawlError(reason)
+        return payload
 
     def ensure_init(self) -> str:
         with self._req_lock:
