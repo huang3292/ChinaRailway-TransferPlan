@@ -35,6 +35,11 @@
   `synchronous=NORMAL`、`temp_store=MEMORY`、`cache_size=-16384`≈16MB 页缓存、
   `mmap_size=0`）。写入统一走 `db.tx()`，事务内实际变更后会
   `bump_data_version()` 让 §6.1 的内存缓存失效重建。
+  `tx()` 开头**显式 `BEGIN`**：Python `sqlite3` 默认只在 DML 前自动开启事务，CREATE/ALTER/DROP 这类 DDL
+  是直接自动提交的，不显式 BEGIN 的话迁移里的建表/加列完全不受回滚保护（中途 Ctrl-C 会留下半迁移状态）；
+  `in_transaction` 判断保证嵌套调用不会重复 BEGIN。异常分支用 `except BaseException` 回滚——
+  Ctrl-C / SystemExit 也会打断写入，若不回滚，该连接仍持有未提交的写事务而 `_write_lock` 已释放，
+  其他线程要等满 `timeout=30` 才抛 `database is locked`。
 - 前端：单文件原生 HTML/JS（`static/index.html`），无构建步骤。
 - 运行依赖：仅 `requests`（见 `requirements.txt`）；未安装时自动回退到标准库 `urllib`。时区优先使用系统 IANA 数据，缺失时固定 UTC+8。
 
@@ -175,6 +180,13 @@ OSM Overpass / Wikidata ──geo/crawl_geo_coords──▶ stations 经纬度 +
 ### 3.1 数据更新逻辑速查
 
 - **原始留档优先**：所有联网响应先写 `raw_payloads`，再解析入业务表；`api_type/params/source/fetched_at` 可追溯，并记录 `http_status/response_headers/error`。非 JSON 页面、HTTP 200 但业务失败的 JSON，以及三次重试后的最终 HTTP/网络失败都以 `api_type='http_error'` 留档，区分风控/维护页与正常空结果；`leftTicket/init` 成功 HTML 也单独留档。
+  **JSON 顶层不是对象也算结构异常**：`resp.json()` 对任意合法 JSON 都成功，接口变更或网关异常时可能返回数组/字符串；
+  `_json` 统一校验 `isinstance(payload, dict)`，否则按风控信号处理（清初始化标记 + 冷却 + `http_error` 留档 + 抛 `CrawlError`）。
+  若不在此拦住，调用方的 `payload.get(...)` 会抛 `AttributeError`——它既不是 `CrawlError`（上层重试/降级全失效），
+  也不会触发冷却与留档，排障时毫无线索。
+- **导入可指定真实抓取时间**：`importer.ingest(..., fetched_at=...)`；`POST /api/import` 与 `/api/import/file`
+  接受可选 `fetched_at`（ISO 8601，非法直接 400）。WHY：结构化入库按 `excluded.fetched_at >= 旧值` 决定谁胜出，
+  一律用当前时刻的话，手动导入的历史快照会永远盖掉库内更新的在线抓取且不留痕迹。
 - **站名表**：`stations` 按 `telecode` upsert，只更新站名/拼音/简称/城市；坐标、重轨邻近、换乘设施由专门维护流程更新。
 - **车站大屏**：`station_trains` 按 `(station_telecode, station_train_code, station_train_date)` **先删后插**；`data:[]` 或官方明确返回“无数据/暂无/不存在”都按权威空结果删除旧记录，并 upsert `station_screen_coverage.status='empty'`。搜索引擎会拒绝在该空站日平移旧时刻表，避免“已确认无车却显示鬼车”。
 - **车次时刻表**：`train_stops` 按 `(train_no, train_date, station_no)` 整份替换；空时刻表不清旧数据，只有非空完整结果才覆盖。
@@ -292,6 +304,9 @@ python learn_train_aliases.py --apply    # 写入 train_code_aliases（source=au
 - **自适应**：连续成功 3 次 → 间隔 ×0.8（不低于 floor）；请求异常/非 JSON/403/429/503 →
   间隔 ×2+0.3（不高于 ceiling），并进入**指数冷却**（30s→60s→…→600s，到点前所有线程
   一律不发请求）。`429/503` 会尊重 `Retry-After`。
+- **抖动不突破下限**：`JITTER_RATIO` 的负向抽样原本会把实际间隔压到配置值以下（1 QPS 下偶发 0.94s），
+  与「全量抓取必须在 1 QPS 以内」的承诺不符；`_throttle` 现在对已过去的时间做硬下限夹取
+  （`wait = max(wait, base - elapsed)`），无论抖动怎么抽，两次发起的间隔都不短于配置值。
 - **手动**：`set_rate("manual", interval)` 固定间隔（1.0–30.0），写入 `settings`，重启后 `_load_rate` 恢复；
   切回 auto 会同时清空冷却。
 - 请求层 `_request` 自带 3 次重试；重试前的等待由冷却主导，不再固定 2/4/6 秒。
@@ -327,6 +342,9 @@ python learn_train_aliases.py --apply    # 写入 train_code_aliases（source=au
 - **"无记录站"不等于失败**：小站当日确实可能一趟图定车都不停，接口返回的
   `无数据/暂无/不存在` 按成功计入断点（关键词与 §12 第 12 条同一套）。收尾只看断点里
   记账的 `failed_stations/failed_trains` 和仍缺的时刻表来判定完成与否。
+- **失败明细同时打到终端**：`Logger.err` 除写 `data/crawl_all_timetables.log` 外还 `print` 到 `stderr`。
+  WHY：长跑数小时的任务里，进度条只显示「失败 N」计数，具体哪一站、什么原因（风控/维护/字段变更）
+  原先要另开日志文件才看得到，无法即时判断是否需要停机。
 - **限速**：默认沿用自适应间隔；`--interval 1.5` 切固定间隔，会写进 `settings` 供交互端共用
   （`--dry-run` 不写）。12306 每日 23:30–05:00 维护，脚本自动休眠等到 05:00 继续。
 - **耗时**：全量约 1.5 万次请求，按 1 秒/请求约 4 小时起；一旦触发风控，自适应间隔会成倍拉长
@@ -390,7 +408,15 @@ python3 crawl_geo_coords.py --audit-only        # 仅离线运行多维质检与
   2. **Wikidata SPARQL 一次性补漏**：针对仍无坐标的国铁站，单次 SPARQL 查询境内车站（`wd:Q55488` + `wdt:P17 wd:Q148` + `wdt:P625`）批量补盲。
 - **Nominatim 合规硬约束**：**严禁**在任何批量抓取流中调用 Nominatim（触发 OSM 1 req/s 使用政策封禁）；`POST /api/geo/nominatim/{telecode}` 仅开放给 UI「疑似/缺坐标站维护」表格的单站人工点查，内置强制 `≥1.5s` 全局冷却锁（`NOMINATIM_COOLDOWN_SEC=1.5`）。
 - **车站换乘设施清单（12306 官方小程序）**：`getStationEquipmentInfoList` 的 `code=4 / title=中转换乘` 表示官方设施清单是否列出该服务。接口实测支持一次传入最多 100 个电报码，全国约 3400 站全量同步约 35 次请求；结果写入 `stations.transfer_facility_*` 并留档 `raw_payloads(api_type=station_facilities)`，后续搜索只读缓存、不额外联网。状态采用 `listed / not_listed / unknown`，**未列出不等于物理上不可换乘**；人工覆盖优先，强制刷新保留人工 `listed/not_listed`。该字段只用于提示，不参与剪枝、建边或自动放行。
+  人工覆盖由 `update_transfer_facilities` 的 `source` 维度落实：`source=official` 的 UPDATE 带
+  `AND (transfer_facility_source IS NULL OR transfer_facility_source != 'manual')`，跑全量同步不会抹掉人工标注
+  （与坐标链路 `coord_status!='verified'` 的保护对称）；函数返回**实际影响行数**，被保护跳过的站不计入同步统计。
 - **断点与人工保护**：断点落 `data/crawl_geo_coords_state.json`（记录已完成切片、`wikidata_done`、流量统计），`--reset`/`--force` 可重置；`coord_status='verified'` 的人工校准站永久受保护，不会被批量流覆盖。
+  **切片失败不得记为完成**：Overpass 查询超时/内存不足时仍返回 HTTP 200，body 形如
+  `{"version":..,"osm3s":{..},"remark":"runtime error: Query timed out"}` 且**没有 `elements` 键**。
+  `_query_overpass_tile` 现在对「非对象 / 有 `remark` / 缺 `elements` 键」一律抛错重试（换端点），
+  否则该切片会被当成空结果写入 `completed_tiles`，`--resume` 永不重抓，这一片的国铁站与重轨站被静默丢弃；
+  `elements` 明确为空列表仍视为合法结果（该切片确实没站）。
 - **多维坐标质检（`audit_station_coords`）**：入库后自动跑三道校验并标出 `coord_status='suspect'`（搜前自动隔离，仅展示于维护队列）：
   1. 中国边界盒检验（`CHINA_BBOX`）；
   2. **同城中位离群检验（按本城离散度自适应）**：阈值 `max(150km, 4σ)`，其中 `σ = 1.4826 × MAD`
@@ -407,6 +433,9 @@ python3 crawl_geo_coords.py --audit-only        # 仅离线运行多维质检与
 
 - `detect_type(text)`：自动识别 `stations / left_ticket / price / station_screen / train_stops`。
 - `parse_left_ticket`：竖线分隔字段，索引见 `LT` 字典；席别余票索引见 `SEAT_FIELDS`。
+  `train_no` 与 `station_train_code` **必须非空**，否则整行跳过。WHY：`train_no` 是 `tickets` 唯一键的一部分，
+  字段布局变更导致它变成空串时，空值会让同一区间不同车次的记录互相 `ON CONFLICT DO UPDATE` 覆盖，票务数据被静默串改
+  （`parse_left_ticket_prices` 早有同类非空校验，两者口径现已统一）。
   **乘车日期以查询日期 `ctx.date` 为准**（`start_train_date` 是始发发车日，长途车会早一两天）。
 - `parse_left_ticket_prices`：从 `leftTicket` 字段 `[39]`（`yp_info_new`）每 10 字符一段解析实时票价与无座等嵌入价格，与余票同步写入 `prices`（`from_station_no`/`to_station_no` 非空时在入库阶段统一 `zfill(2)`）。
 - `parse_price`：键映射见 `PRICE_KEYS`（如 `O→二等座 ze`、`M→一等座 zy`、`A9/9→商务座 swz`）。

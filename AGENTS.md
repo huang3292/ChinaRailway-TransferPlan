@@ -49,6 +49,25 @@
   train_stops/tickets/prices/raw_payloads/station_screen_coverage/transfer_*/settings）
   的列**只允许增加，不允许改名或删除**；版本号比程序新的库文件必须拒绝打开（不许按旧 DDL 回写）；
   第三方未知表一律原样保留。地理/坐标等新功能表不受此契约约束，可自由演进。
+- **`db.tx()` 必须显式 `BEGIN`**：Python `sqlite3` 默认只在 DML 前自动开事务，**CREATE/ALTER/DROP 是直接自动提交的**——
+  不显式 BEGIN 的话迁移里的建表/加列完全不受回滚保护，中途 Ctrl-C 会留下半迁移状态。
+  异常分支必须 `except BaseException`（Ctrl-C/SystemExit 也会打断写入，不回滚会让连接持有悬挂写事务，
+  其他线程等满 `timeout=30` 才报 `database is locked`）。加参数时注意嵌套调用，靠 `in_transaction` 判断避免重复 BEGIN。
+- **“HTTP 200 + 内容异常”不能当成功**（本项目踩过三次）：
+  1. 12306 返回 JSON 但顶层是数组/字符串 → `_json` 必须 `isinstance(payload, dict)` 校验，
+     否则调用方 `payload.get(...)` 抛 `AttributeError`，既不是 `CrawlError`（重试/降级全失效）也不触发冷却与留档；
+  2. Overpass 超时返回 `remark` 且**无 `elements` 键** → 必须抛错重试，否则该切片被写入 `completed_tiles`，
+     `--resume` 永不重抓，这一片的国铁站与重轨站被静默丢弃；
+  3. `parse_left_ticket` 的 `train_no`/`station_train_code` 为空 → 必须跳过整行，空值会让同一区间不同车次
+     互相 `ON CONFLICT` 覆盖、票务数据被静默串改。
+- **人工标注不得被批量同步覆盖**：`update_transfer_facilities(source="official")` 的 UPDATE 带
+  `AND (transfer_facility_source IS NULL OR transfer_facility_source != 'manual')`，
+  与坐标链路 `coord_status!='verified'` 的保护对称；返回值是**实际影响行数**（被保护跳过的站不计入统计）。
+- **手动导入必须能指定真实抓取时间**：`importer.ingest(..., fetched_at=...)`，接口层校验 ISO 8601。
+  结构化入库按 `excluded.fetched_at >= 旧值` 决定谁胜出，一律用当前时刻的话，
+  导入的历史快照会永远盖掉库内更新的在线抓取且不留痕迹。
+- **限速抖动不得突破下限**：`_throttle` 对已过去的时间做硬下限夹取（`wait = max(wait, base - elapsed)`），
+  否则负向抖动会把实际间隔压到配置值以下（1 QPS 下偶发 0.94s），与“全量抓取必须在 1 QPS 以内”不符。
 
 ## Git 与运维
 - 高危操作（push、reset、删除、覆盖）前先备份、验证零丢失、展示差异。
