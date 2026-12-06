@@ -3,7 +3,7 @@ import re
 import threading
 import time
 import uuid
-from datetime import date as dt_date
+from datetime import date as dt_date, datetime
 
 import types as _types
 from typing import Any as _Any, Union as _Union, get_args as _get_args, get_origin as _get_origin, get_type_hints as _get_type_hints
@@ -656,14 +656,30 @@ class ImportBody(BaseModel):
     date: str | None = None
     from_station_no: str | None = None
     to_station_no: str | None = None
+    # WHY: 导入历史样本时必须能带真实抓取时间，否则旧快照会按「当前时刻」盖掉库内更新的在线数据。
+    fetched_at: str | None = None
+
+
+def _check_fetched_at(value: str | None) -> str | None:
+    """校验导入时显式指定的抓取时间（ISO 8601），非法直接 400。"""
+    if value is None or not str(value).strip():
+        return None
+    raw = str(value).strip()
+    try:
+        datetime.fromisoformat(raw)
+    except ValueError:
+        raise HTTPException(400, "fetched_at 必须是 ISO 8601 时间（如 2026-11-20T08:30:00）")
+    return raw
 
 
 @app.post("/api/import")
 def do_import(body: ImportBody):
     if body.date:
         _check_date(body.date)
-    ctx = body.model_dump(exclude={"payload", "api_type"})
-    return _run(importer.ingest, body.payload, body.api_type, ctx, "import")
+    fetched_at = _check_fetched_at(body.fetched_at)
+    ctx = body.model_dump(exclude={"payload", "api_type", "fetched_at"})
+    return _run(importer.ingest, body.payload, body.api_type, ctx, "import",
+                fetched_at=fetched_at)
 
 
 @app.post("/api/import/file")
@@ -671,9 +687,11 @@ async def do_import_file(file: UploadFile, api_type: str | None = None,
                          train_no: str | None = None, station_train_code: str | None = None,
                          station: str | None = None,
                          date: str | None = None,
-                         from_station_no: str | None = None, to_station_no: str | None = None):
+                         from_station_no: str | None = None, to_station_no: str | None = None,
+                         fetched_at: str | None = None):
     if date:
         _check_date(date)
+    fetched_at = _check_fetched_at(fetched_at)
     raw = await file.read()
     try:
         text = raw.decode("utf-8-sig")
@@ -682,7 +700,8 @@ async def do_import_file(file: UploadFile, api_type: str | None = None,
         text = raw.decode("gb18030", errors="replace")
     ctx = {"train_no": train_no, "station_train_code": station_train_code, "station": station,
            "date": date, "from_station_no": from_station_no, "to_station_no": to_station_no}
-    return _run(importer.ingest, text, api_type or None, ctx, "import")
+    return _run(importer.ingest, text, api_type or None, ctx, "import",
+                fetched_at=fetched_at)
 
 
 # ---------- 爬取 ----------

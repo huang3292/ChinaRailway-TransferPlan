@@ -56,7 +56,8 @@ def replay_screen(payload_text: str, params_text: str | None, raw_id: int, fetch
 
 
 def ingest(text: str, api_type: str | None = None, ctx: dict | None = None,
-           source: str = "import", http_meta: dict | None = None) -> dict:
+           source: str = "import", http_meta: dict | None = None,
+           fetched_at: str | None = None) -> dict:
     ctx = {k: v for k, v in (ctx or {}).items() if v}
     api_type = api_type or parsers.detect_type(text)
     if api_type not in API_TYPES:
@@ -81,7 +82,10 @@ def ingest(text: str, api_type: str | None = None, ctx: dict | None = None,
     # WHY: 若当日大屏已停运清空(valid empty list)，必须清理旧记录，否则过时停运车次会永久残留在 station_trains 中。
     with db._write_lock, db.tx() as conn:
         http_status, response_headers = db._raw_http_fields(http_meta)
-        fetched_at = db.cn_now().isoformat(timespec="seconds")
+        # WHY: fetched_at 决定「同一行谁胜出」的守卫比较（excluded.fetched_at >= 旧值）。
+        # 手动导入历史样本时若一律用当前时刻，旧快照会永远胜过库内更新的在线抓取并静默覆盖。
+        # 允许调用方传入样本的真实抓取时间；未传时维持现状用当前时刻。
+        fetched_at = (fetched_at or "").strip() or db.cn_now().isoformat(timespec="seconds")
         cur = conn.execute(
             """INSERT INTO raw_payloads(api_type,params,source,fetched_at,payload,
                    http_status,response_headers,error) VALUES(?,?,?,?,?,?,?,?)""",

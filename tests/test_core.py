@@ -6482,6 +6482,76 @@ class TestTenthRoundAuditFixes(TempDBTestCase):
         payload = {"data": {"result": ["|".join(fields)]}}
         self.assertEqual(parsers.parse_left_ticket(payload, {"date": "2026-12-10"}), [])
 
+    def test_throttle_never_shorter_than_configured_interval(self):
+        """负向抖动不得把实际间隔压到配置值以下（1 QPS 承诺）。"""
+        c = crawler.Crawler()
+        c._manual = 1.0
+        c._interval = 1.0
+        c._last = 0.0
+        times = []
+        for _ in range(8):
+            c._throttle()
+            times.append(time.monotonic())
+        gaps = [b - a for a, b in zip(times, times[1:])]
+        self.assertGreaterEqual(min(gaps), 0.98,
+                                f"最短间隔 {min(gaps):.3f}s 短于配置 1.0s，限速被抖动突破")
+
+    def test_import_with_explicit_fetched_at_does_not_override_newer(self):
+        """导入旧快照时显式带真实抓取时间，不得盖掉库内更新的在线数据。"""
+        payload = {"data": {"result": []}}
+        fields = [""] * 60
+        fields[parsers.LT["train_no"]] = "240000G1234"
+        fields[parsers.LT["station_train_code"]] = "G1234"
+        fields[parsers.LT["from_station_telecode"]] = "XMS"
+        fields[parsers.LT["to_station_telecode"]] = "PTF"
+        fields[parsers.LT["from_station_no"]] = "01"
+        fields[parsers.LT["to_station_no"]] = "02"
+        fields[parsers.LT["start_time"]] = "08:00"
+        fields[parsers.LT["arrive_time"]] = "09:00"
+        fields[parsers.LT["duration"]] = "01:00"
+        line = "|".join(fields)
+        text = json.dumps({"data": {"result": [line]}}, ensure_ascii=False)
+        ctx = {"date": "2026-12-10", "train_no": "240000G1234"}
+
+        # 先入库一条「较新」的在线数据
+        importer.ingest(text, "left_ticket", ctx, "crawl",
+                        fetched_at="2026-12-06T10:00:00")
+        # 再导入一份「较旧」的历史样本
+        importer.ingest(text, "left_ticket", ctx, "import",
+                        fetched_at="2026-11-01T10:00:00")
+        row = db.rows("SELECT fetched_at FROM tickets WHERE train_no='240000G1234'")[0]
+        self.assertEqual(row["fetched_at"], "2026-12-06T10:00:00",
+                         "旧快照不得覆盖更新的在线数据")
+
+    def test_import_explicit_fetched_at_can_override_older(self):
+        """显式带更新的时间时，导入应当覆盖库内更旧的记录。"""
+        fields = [""] * 60
+        fields[parsers.LT["train_no"]] = "240000G9999"
+        fields[parsers.LT["station_train_code"]] = "G9999"
+        fields[parsers.LT["from_station_telecode"]] = "XMS"
+        fields[parsers.LT["to_station_telecode"]] = "PTF"
+        fields[parsers.LT["from_station_no"]] = "01"
+        fields[parsers.LT["to_station_no"]] = "02"
+        fields[parsers.LT["start_time"]] = "08:00"
+        fields[parsers.LT["arrive_time"]] = "09:00"
+        fields[parsers.LT["duration"]] = "01:00"
+        text = json.dumps({"data": {"result": ["|".join(fields)]}}, ensure_ascii=False)
+        ctx = {"date": "2026-12-10", "train_no": "240000G9999"}
+        importer.ingest(text, "left_ticket", ctx, "crawl", fetched_at="2026-11-01T10:00:00")
+        importer.ingest(text, "left_ticket", ctx, "import", fetched_at="2026-12-06T10:00:00")
+        row = db.rows("SELECT fetched_at FROM tickets WHERE train_no='240000G9999'")[0]
+        self.assertEqual(row["fetched_at"], "2026-12-06T10:00:00")
+
+    def test_import_fetched_at_validation_rejects_garbage(self):
+        from app import main as main_mod
+        with self.assertRaises(Exception) as ctx:
+            main_mod._check_fetched_at("昨天")
+        self.assertIn("ISO 8601", str(ctx.exception))
+        self.assertIsNone(main_mod._check_fetched_at(None))
+        self.assertIsNone(main_mod._check_fetched_at("  "))
+        self.assertEqual(main_mod._check_fetched_at("2026-11-20T08:30:00"),
+                         "2026-11-20T08:30:00")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -257,10 +257,17 @@ class Crawler:
             self._check_cancel(ev)
             now = time.monotonic()
             with self._lock:
-                target = self._manual if self._manual is not None else self._interval
+                base = self._manual if self._manual is not None else self._interval
+                target = base
                 # 抖动只影响“下一次最早发起时刻”，不改变长期平均速率。
                 target *= 1.0 + random.uniform(-JITTER_RATIO, JITTER_RATIO)
                 wait = target - (now - self._last)
+                # WHY: 负向抖动会让实际间隔短于配置值（如 1 QPS 下偶发 0.94s），
+                # 与文件头「全量抓取必须在 1 QPS 以内」的承诺不符。这里对已过去的时间做
+                # 硬下限夹取：无论抖动怎么抽，两次发起的间隔都不短于 base。
+                floor = base - (now - self._last)
+                if wait < floor:
+                    wait = floor
                 cooldown = self._cooldown_until - now
                 if cooldown > wait:
                     wait = cooldown
