@@ -6191,6 +6191,51 @@ class TestRenumberingAndLegacyCompat(TempDBTestCase):
         self.assertIn("A1", {s["telecode"] for s in db.resolve_stations("甲站")})
         self.assertEqual(transfer._price_map("2026-11-21")[("T1", "01", "05")]["items"][0]["price"], 100.0)
 
+    def test_rebuild_keeps_row_with_latest_fetched_at(self):
+        """重复行合并时按 fetched_at 取最新：即使"新数据"的 rowid 更小（原地 UPDATE 过的旧库）。"""
+        for table in ("tickets",):
+            with db._write_lock, db.tx() as conn:
+                conn.execute(f"DROP TABLE {table}")
+                conn.execute(self._v0_ddl(table))
+                conn.execute("ALTER TABLE tickets ADD COLUMN fetched_at TEXT")
+                conn.execute("PRAGMA user_version=0")
+                # 新版数据先插入（rowid 小、fetched_at 新）；旧版后插入（rowid 大、fetched_at 旧）
+                conn.executemany(
+                    """INSERT INTO tickets(train_no,station_train_code,train_date,from_telecode,
+                           to_telecode,from_station_no,to_station_no,start_time,arrive_time,seats,fetched_at)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                    [("T1", "G1", "2026-11-21", None, None, "01", "05", "09:00", "13:00", '{"ze":"9"}', "2026-11-20T10:00:00"),
+                     ("T1", "G1", "2026-11-21", None, None, "01", "05", "08:00", "12:00", '{"ze":"1"}', "2026-11-20T08:00:00")])
+        db.init_db()
+        tk = db.rows("SELECT seats, fetched_at FROM tickets")
+        self.assertEqual(len(tk), 1)
+        self.assertEqual(tk[0]["seats"], '{"ze":"9"}', "必须按 fetched_at 保留最新一版，而不是最后插入的那行")
+        self.assertEqual(tk[0]["fetched_at"], "2026-11-20T10:00:00")
+
+    def test_rebuild_normalizes_null_in_notnull_default_columns(self):
+        """重建表里非键"必填+默认值"列的 NULL 必须归一成默认值，而不是迁移失败。
+
+        依据 SQLite 文档：INSERT OR REPLACE 遇 NOT NULL 冲突时自动用该列默认值替换 NULL。
+        本用例把这一语义钉住（模拟第三方分叉把 train_code_aliases 建成可空并塞 NULL）。
+        """
+        with db._write_lock, db.tx() as conn:
+            ddl = db._table_ddl("train_code_aliases").replace(
+                "CREATE TABLE IF NOT EXISTS train_code_aliases",
+                "CREATE TABLE train_code_aliases", 1
+            ).replace("source TEXT NOT NULL DEFAULT 'manual',", "source TEXT,") \
+             .replace("confidence REAL NOT NULL DEFAULT 1.0,", "confidence REAL,")
+            conn.execute("DROP TABLE train_code_aliases")
+            conn.execute(ddl)
+            conn.execute("PRAGMA user_version=0")
+            conn.execute(
+                """INSERT INTO train_code_aliases(old_train_no,old_code,new_train_no,new_code,source,confidence)
+                   VALUES('27000D123400','D1234','99000T123400','T1234',NULL,NULL)""")
+        db.init_db()
+        row = db.rows("SELECT source, confidence FROM train_code_aliases")
+        self.assertEqual(len(row), 1)
+        self.assertEqual(row[0]["source"], "manual", "NULL 必须归一成声明的默认值")
+        self.assertEqual(row[0]["confidence"], 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

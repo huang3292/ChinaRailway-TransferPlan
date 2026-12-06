@@ -415,11 +415,17 @@ def _rebuild_table(conn, table: str, key_affinity: dict[str, str]) -> int:
         if c in key_affinity:
             exprs.append(f"COALESCE({c}, '')" if key_affinity[c] == "TEXT" else f"COALESCE({c}, 0)")
         else:
+            # 非键 NOT NULL DEFAULT 列无需显式 COALESCE：INSERT OR REPLACE 遇 NOT NULL
+            # 冲突时 SQLite 会自动用该列声明的默认值替换 NULL（无默认值则报错，宁响勿丢）。
             exprs.append(c)
     # ORDER BY rowid 升序 + INSERT OR REPLACE：同一唯一键的后到行覆盖先到行，最终保留最新一版。
+    # fetched_at 存在时把"最新抓取"排到最后，原地 UPDATE 过的老库也能保住最新一版。
+    order = "ORDER BY rowid"
+    if "fetched_at" in shared:
+        order = "ORDER BY COALESCE(fetched_at, ''), rowid"
     conn.execute(
         f"INSERT OR REPLACE INTO {tmp} ({', '.join(shared + extra)}) "
-        f"SELECT {', '.join(exprs + extra)} FROM {table} ORDER BY rowid"
+        f"SELECT {', '.join(exprs + extra)} FROM {table} {order}"
     )
     conn.execute(f"DROP TABLE {table}")
     conn.execute(f"ALTER TABLE {tmp} RENAME TO {table}")
