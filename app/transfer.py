@@ -3508,6 +3508,13 @@ def _search_multi(services, fkeys, tkeys, base_min, min_wait, max_wait, max_legs
         sv = allowed_sv[si]
         stops = sv["stops"]
         sv_codes, s_keys, s_canons, s_cities, _, sv_tier = sv_meta[si]
+        # 已确认映射的镜像写法并入禁用集（与 BFS 扩展处同口径，保证支配比较可比）
+        init_no_set = frozenset((sv["train_no"],))
+        _ano = alias_no.get(sv["train_no"])
+        if _ano:
+            init_no_set = init_no_set | frozenset((_ano,))
+        init_code_set = sv_codes | frozenset(
+            c for c in (alias_code.get(c) for c in sv_codes) if c)
         st = stops[i]
         if s_keys[i] not in fkeys:
             continue
@@ -3581,7 +3588,7 @@ def _search_multi(services, fkeys, tkeys, base_min, min_wait, max_wait, max_legs
                 "arr": arr0, "station": bk, "name": b["name"], "city": b_city,
                 "to_tc": b["telecode"],
                 "passed": passed, "closed_cities": closed_cities,
-                "used_trains": frozenset((sv["train_no"],)), "used_codes": sv_codes,
+                "used_trains": init_no_set, "used_codes": init_code_set,
                 "leg_refs": ((si, i, j, n0),), "tr_refs": (),
                 "start": dep0, "has_seats": has_seat_raw(sv, st, b, dep0),
                 "cost": c0, "cost_known": c0_known, "tier": sv_tier,
@@ -3812,6 +3819,15 @@ def _search_multi(services, fkeys, tkeys, base_min, min_wait, max_wait, max_legs
                     if is_last and not dest_idx:
                         continue
                     sv = allowed_sv[si]
+                    # 已确认映射的镜像写法并入禁用集：同一趟车以两种车次号出现时，
+                    # 两条同物理路径的 used_trains/used_codes 才能互相支配（否则会被
+                    # 当成两条独立分支重复探索，白白扩大搜索空间；只影响效率不影响正确性）。
+                    sv_no_set = frozenset((sv["train_no"],))
+                    _ano = alias_no.get(sv["train_no"])
+                    if _ano:
+                        sv_no_set = sv_no_set | frozenset((_ano,))
+                    sv_code_set = sv_codes | frozenset(
+                        c for c in (alias_code.get(c) for c in sv_codes) if c)
                     # 判重三条证据（与 _search_screen 同口径）：同一 train_no、原值/ZNV-ZTK 同码、
                     # 或已确认的改号映射（旧车次号↔新车次号，两个方向都算同一趟车）。
                     sv_cu = (sv.get("code") or "").strip().upper()
@@ -4002,8 +4018,8 @@ def _search_multi(services, fkeys, tkeys, base_min, min_wait, max_wait, max_legs
                                 "arr": arr_j, "station": bk, "name": b["name"], "city": b_city,
                                 "to_tc": b["telecode"],
                                 "passed": new_passed, "closed_cities": new_closed,
-                                "used_trains": state["used_trains"] | frozenset((sv["train_no"],)),
-                                "used_codes": state["used_codes"] | sv_codes,
+                                "used_trains": state["used_trains"] | sv_no_set,
+                                "used_codes": state["used_codes"] | sv_code_set,
                                 "leg_refs": new_lrefs,
                                 "tr_refs": new_trrefs,
                                 "start": state["start"],
