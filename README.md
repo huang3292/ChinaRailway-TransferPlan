@@ -164,6 +164,13 @@ OSM Overpass / Wikidata ──geo/crawl_geo_coords──▶ stations 经纬度 +
   `tickets/prices.fetched_at` 按 `raw_id` 从留档回填。
 - 逐版本验证见 `tests/test_core.py::TestRenumberingAndLegacyCompat.test_v0_database_converges_to_final_schema_without_data_loss`
   （构造 v0 形态：键列可空、无 `fetched_at`、多一个第三方列，升级后校验结构收敛、行不丢、约束真的生效）。
+- **向后兼容契约**（`tests/test_core.py::TestMainDbBackwardCompat` 钉死，只约束主数据库；地理等新功能表可自由演进）：
+  - 核心表（`stations/station_trains/train_stops/tickets/prices/raw_payloads/station_screen_coverage/transfer_groups/members/overrides/settings`）
+    的列**只允许增加，不允许改名或删除**——契约里钉死了从 git 历史提取的 v1/v2 真实列清单，
+    任何手滑改名/删列都会被测试抓住；
+  - 版本号比程序更新的库文件（`user_version > SCHEMA_VERSION`）**拒绝打开**，防止按旧 DDL 把新结构改坏；
+  - v2 库升级到 v3 自动补建 `train_code_aliases`，业务数据原样保留；
+  - 第三方/未知表在迁移中原样保留。
 
 ### 3.1 数据更新逻辑速查
 

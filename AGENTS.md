@@ -45,6 +45,10 @@
 - **schema 只能靠重建表演进**：SQLite 无法 `ALTER` 补 `UNIQUE`、改 `NOT NULL`/默认值。
   `init_db()` 用 `_needs_rebuild`（唯一键 + 列类型/notnull/默认值）逐表比对终版 DDL，只在不一致时重建，
   并保留老库里的额外列与 `id`。新增列务必同时写 `ALTER` 分支，否则老库永远拿不到。
+- **主数据库向后兼容契约**（`TestMainDbBackwardCompat` 钉死）：核心表（stations/station_trains/
+  train_stops/tickets/prices/raw_payloads/station_screen_coverage/transfer_*/settings）
+  的列**只允许增加，不允许改名或删除**；版本号比程序新的库文件必须拒绝打开（不许按旧 DDL 回写）；
+  第三方未知表一律原样保留。地理/坐标等新功能表不受此契约约束，可自由演进。
 
 ## Git 与运维
 - 高危操作（push、reset、删除、覆盖）前先备份、验证零丢失、展示差异。

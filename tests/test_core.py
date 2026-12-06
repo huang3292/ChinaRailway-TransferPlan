@@ -6237,5 +6237,91 @@ class TestRenumberingAndLegacyCompat(TempDBTestCase):
         self.assertEqual(row[0]["confidence"], 1.0)
 
 
+class TestMainDbBackwardCompat(TempDBTestCase):
+    """主数据库向后兼容契约（只约束核心表；地理等新功能表可自由演进）：
+
+    1) 历史版本(v1/v2)的主表列必须是当前终版的子集——列只允许增加，
+       不允许改名/删除（改名对旧库等价于“丢旧列+多新列”，旧数据会读不出来）；
+    2) 任意历史版本号的库都能收敛到终版且不丢数据；
+    3) 版本号比程序更新的库必须拒绝打开（防止按旧 DDL 把新结构改坏）；
+    4) 第三方/未知表一律不碰。
+    """
+
+    # 从 git 历史提取的真实历史列清单（v1=a2e9181, v2=ad940c9），作为契约字面量钉死
+    LEGACY_V1_COLS = {
+        "stations": ['telecode', 'name', 'pinyin', 'short', 'city', 'lat', 'lon', 'coord_source', 'coord_updated_at', 'coord_status', 'coord_grid', 'coord_confidence', 'coord_issue', 'transit_zone_id', 'nearest_rail_stop_distance_m', 'rail_access_mode', 'is_major_hub', 'transfer_facility_status', 'transfer_facility_source', 'transfer_facility_checked_at', 'transfer_facility_note'],
+        "station_trains": ['id', 'station_telecode', 'station_name', 'query_date', 'station_train_code', 'train_no', 'station_train_date', 'start_train_date', 'station_no', 'arrive_time', 'start_time', 'stopover_time', 'arrive_day_diff', 'start_day_diff', 'start_station_name', 'start_station_telecode', 'end_station_name', 'end_station_telecode', 'train_class_name', 'seat_types', 'running_fig', 'train_style', 'jiaolu_train_style', 'train_flag', 'start_start_time', 'end_arrive_time', 'running_time', 'distance', 'raw_id'],
+        "train_stops": ['id', 'train_no', 'station_train_code', 'train_date', 'station_no', 'station_name', 'telecode', 'arrive_time', 'start_time', 'stopover_time', 'enabled', 'raw_id'],
+        "tickets": ['id', 'train_no', 'station_train_code', 'train_date', 'from_telecode', 'to_telecode', 'from_station_no', 'to_station_no', 'start_time', 'arrive_time', 'duration', 'can_web_buy', 'seat_types', 'seats', 'exchange_train_flag', 'dw_flag', 'train_flag', 'raw_id'],
+        "prices": ['id', 'train_no', 'station_train_code', 'train_date', 'from_station_no', 'to_station_no', 'seat_type', 'seat_name', 'price', 'raw_id'],
+        "raw_payloads": ['id', 'api_type', 'params', 'source', 'fetched_at', 'payload', 'http_status', 'response_headers', 'error'],
+        "station_screen_coverage": ['station_telecode', 'service_date', 'status', 'fetched_at', 'raw_id'],
+        "transfer_groups": ['id', 'name', 'default_extra_min', 'note', 'enabled_by_default', 'connect_mode', 'hub_telecode', 'created_at'],
+        "transfer_group_members": ['group_id', 'telecode'],
+        "transfer_pair_overrides": ['id', 'a_telecode', 'b_telecode', 'mode', 'custom_extra_min', 'note', 'created_at', 'updated_at'],
+        "settings": ['key', 'value'],
+    }
+    LEGACY_V2_COLS = {
+        "stations": ['telecode', 'name', 'pinyin', 'short', 'city', 'lat', 'lon', 'coord_source', 'coord_updated_at', 'coord_status', 'coord_grid', 'coord_confidence', 'coord_issue', 'transit_zone_id', 'nearest_rail_stop_distance_m', 'rail_access_mode', 'is_major_hub', 'hub_override', 'transfer_facility_status', 'transfer_facility_source', 'transfer_facility_checked_at', 'transfer_facility_note'],
+        "station_trains": ['id', 'station_telecode', 'station_name', 'query_date', 'station_train_code', 'train_no', 'station_train_date', 'start_train_date', 'station_no', 'arrive_time', 'start_time', 'stopover_time', 'arrive_day_diff', 'start_day_diff', 'start_station_name', 'start_station_telecode', 'end_station_name', 'end_station_telecode', 'train_class_name', 'seat_types', 'running_fig', 'train_style', 'jiaolu_train_style', 'train_flag', 'start_start_time', 'end_arrive_time', 'running_time', 'distance', 'raw_id'],
+        "train_stops": ['id', 'train_no', 'station_train_code', 'train_date', 'station_no', 'station_name', 'telecode', 'arrive_time', 'start_time', 'stopover_time', 'enabled', 'raw_id'],
+        "tickets": ['id', 'train_no', 'station_train_code', 'train_date', 'from_telecode', 'to_telecode', 'from_station_no', 'to_station_no', 'start_time', 'arrive_time', 'duration', 'can_web_buy', 'seat_types', 'seats', 'exchange_train_flag', 'dw_flag', 'train_flag', 'fetched_at', 'raw_id'],
+        "prices": ['id', 'train_no', 'station_train_code', 'train_date', 'from_station_no', 'to_station_no', 'seat_type', 'seat_name', 'price', 'fetched_at', 'raw_id'],
+        "raw_payloads": ['id', 'api_type', 'params', 'source', 'fetched_at', 'payload', 'http_status', 'response_headers', 'error'],
+        "station_screen_coverage": ['station_telecode', 'service_date', 'status', 'fetched_at', 'raw_id'],
+        "transfer_groups": ['id', 'name', 'default_extra_min', 'note', 'enabled_by_default', 'connect_mode', 'hub_telecode', 'created_at'],
+        "transfer_group_members": ['group_id', 'telecode'],
+        "transfer_pair_overrides": ['id', 'a_telecode', 'b_telecode', 'mode', 'custom_extra_min', 'note', 'created_at', 'updated_at'],
+        "settings": ['key', 'value'],
+    }
+
+    def _final_cols(self) -> dict:
+        db.init_db()
+        return {t: {r["name"] for r in db.rows(f"PRAGMA table_info({t})")}
+                for t in self.LEGACY_V1_COLS}
+
+    def test_legacy_column_sets_are_subset_of_final(self):
+        final = self._final_cols()
+        for ver, legacy in (("v1", self.LEGACY_V1_COLS), ("v2", self.LEGACY_V2_COLS)):
+            for t, cols in legacy.items():
+                missing = set(cols) - final[t]
+                self.assertFalse(
+                    missing,
+                    f"{ver} 的 {t} 列 {sorted(missing)} 在当前终版中消失了——"
+                    "主表列只允许增加，不允许改名或删除（改名=丢旧列，旧数据读不出来）")
+
+    def test_v2_database_gains_alias_table_without_data_loss(self):
+        db.init_db()
+        with db._write_lock, db.tx() as conn:
+            conn.execute(
+                """INSERT INTO tickets(train_no,station_train_code,train_date,from_telecode,
+                       to_telecode,from_station_no,to_station_no,start_time,arrive_time,seats)
+                   VALUES('T1','G1','2026-11-21','A1','C1','01','05','08:00','12:00','{"ze":"1"}')""")
+            conn.execute("DROP TABLE train_code_aliases")
+            conn.execute("PRAGMA user_version=2")
+        db.init_db()
+        self.assertEqual(db.rows("PRAGMA user_version")[0]["user_version"], db.SCHEMA_VERSION)
+        self.assertEqual(len(db.rows("SELECT * FROM train_code_aliases")), 0, "新表空启动")
+        tk = db.rows("SELECT train_no, seats FROM tickets")
+        self.assertEqual(tk, [{"train_no": "T1", "seats": '{"ze":"1"}'}], "v2 库升级不丢数据")
+
+    def test_newer_database_file_is_refused(self):
+        with db._write_lock, db.tx() as conn:
+            conn.execute("PRAGMA user_version=99")
+        with self.assertRaises(RuntimeError):
+            db.init_db()
+
+    def test_foreign_extra_table_survives_migration(self):
+        db.init_db()
+        with db._write_lock, db.tx() as conn:
+            conn.execute("CREATE TABLE user_notes(note TEXT)")
+            conn.execute("INSERT INTO user_notes VALUES('用户自己的数据')")
+            conn.execute("DROP TABLE train_code_aliases")
+            conn.execute("PRAGMA user_version=0")
+        db.init_db()
+        self.assertEqual([r["note"] for r in db.rows("SELECT * FROM user_notes")],
+                         ["用户自己的数据"], "未知来源的第三方表在迁移中必须原样保留")
+
+
 if __name__ == "__main__":
     unittest.main()

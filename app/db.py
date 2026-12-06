@@ -480,8 +480,16 @@ def tx(bump: bool = True):
 def init_db():
     pending: set[str] = set()
     with _write_lock, tx() as conn:
-        conn.executescript(SCHEMA)
         prev_ver = int(conn.execute("PRAGMA user_version").fetchone()[0] or 0)
+        if prev_ver > SCHEMA_VERSION:
+            # WHY: 更高版本程序可能已按更新的 DDL 演进过该库；本版本按自己的终版 DDL
+            # 做“结构收敛”会把那些演进悄悄回退（额外列虽保留，列规格/版本号却被改写），
+            # 之后新版程序再打开时行为不可预测。宁可明确拒绝，让用户先升级程序。
+            raise RuntimeError(
+                f"数据库文件的 schema 版本(user_version={prev_ver})比当前程序支持的"
+                f"版本({SCHEMA_VERSION})更新，为避免把新结构改坏已拒绝打开。"
+                "请先升级程序版本，或改用与本程序匹配的数据库文件。")
+        conn.executescript(SCHEMA)
         # 上一次迁移若在回填前中断，标记会留在 settings 里，本次必须补做回填
         pending = {
             r[0] for r in conn.execute(
