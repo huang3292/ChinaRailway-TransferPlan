@@ -1,5 +1,8 @@
 import json
+import os
 import re
+import sqlite3
+import tempfile
 import threading
 import time
 import uuid
@@ -129,7 +132,7 @@ class MiniApp:
         self.mounts.append((path.rstrip("/"), app_obj))
 
 
-from . import china_geo, crawl_scope, db, geo, importer, parsers, paths, rail_lines, transfer
+from . import china_geo, crawl_scope, db, db_import, geo, importer, parsers, paths, rail_lines, transfer
 from .crawler import CrawlCancelled, CrawlError, crawler, station_timetable_context
 
 app = MiniApp(title="12306 智能中转")
@@ -702,6 +705,32 @@ async def do_import_file(file: UploadFile, api_type: str | None = None,
            "date": date, "from_station_no": from_station_no, "to_station_no": to_station_no}
     return _run(importer.ingest, text, api_type or None, ctx, "import",
                 fetched_at=fetched_at)
+
+
+@app.post("/api/import/rail_db")
+async def do_import_rail_db(file: UploadFile, mode: str = "merge"):
+    if mode not in ("merge", "replace"):
+        raise HTTPException(400, "mode 必须为 merge 或 replace")
+    data = await file.read()
+    if not data:
+        raise HTTPException(400, "上传文件为空")
+    if len(data) > 2 * 1024 * 1024 * 1024:
+        raise HTTPException(400, "数据库文件超过 2GB 上限")
+    upload_dir = paths.data_dir() / "uploads"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    tmp = tempfile.NamedTemporaryFile(dir=upload_dir, suffix=".db", delete=False)
+    try:
+        tmp.write(data)
+        tmp.close()
+        try:
+            return db_import.import_db(tmp.name, mode)
+        except sqlite3.Error as e:
+            raise HTTPException(400, f"数据库导入失败：{e}") from e
+    finally:
+        try:
+            os.unlink(tmp.name)
+        except OSError:
+            pass
 
 
 # ---------- 爬取 ----------
@@ -1679,6 +1708,27 @@ def _parse_group_ids(raw: str | None) -> list[int] | None:
     return out
 
 
+def _parse_cross_stations(raw: str | None) -> list[str]:
+    return list(dict.fromkeys(x.strip().upper() for x in str(raw or "").split(",") if x.strip()))
+
+
+def _resolve_custom_cross_stations(stations: list[str] | None, query: str = "",
+                                   mode: str | None = None) -> list[str]:
+    normalized = list(dict.fromkeys(str(x).strip().upper() for x in (stations or []) if str(x).strip()))
+    q = str(query or "").strip()
+    if not normalized and not q:
+        raise HTTPException(400, "自定义异站模式至少需要 1 个车站")
+    resolved = db.resolve_stations(q, True, mode) if q else []
+    if q and not resolved:
+        raise HTTPException(400, db.station_resolve_error(q, mode))
+    out = sorted(set(normalized) | {str(s["telecode"]).strip().upper() for s in resolved if s.get("telecode")})
+    if not out:
+        raise HTTPException(400, "自定义异站模式未解析到有效车站")
+    if len(out) > geo.MAX_CUSTOM_CROSS_STATIONS:
+        raise HTTPException(400, f"自定义异站模式最多选择 {geo.MAX_CUSTOM_CROSS_STATIONS} 个车站，当前匹配 {len(out)} 个")
+    return out
+
+
 def _validate_search_params(date: str, max_legs: int, cross_extra: int,
                             frontier_k: int | None, prune_level: str,
                             max_total_min: int | None, detour_ratio: float | None,
@@ -1696,7 +1746,11 @@ def _validate_search_params(date: str, max_legs: int, cross_extra: int,
                             province_mode: str = "off",
                             min_wait: int | None = None,
                             max_wait: int | None = None,
-                            limit: int | None = None):
+                            limit: int | None = None,
+                            cross_mode: str = "radius",
+                            cross_stations: list[str] | None = None,
+                            cross_station_query: str = "",
+                            cross_station_mode: str | None = None):
     _check_date(date)
     if max_legs < 1 or max_legs > 6:
         raise HTTPException(400, "max_legs 必须在 1-6 之间")
@@ -1720,7 +1774,7 @@ def _validate_search_params(date: str, max_legs: int, cross_extra: int,
         raise HTTPException(400, "transit_discount_min 必须在 0-60 分钟之间")
     if transit_proximity_m < 200 or transit_proximity_m > 5000:
         raise HTTPException(400, "transit_proximity_m 必须在 200-5000 米之间")
-    if cross_radius_km == 0 and fallback_ungeocoded:
+    if cross_mode == "radius" and cross_radius_km == 0 and fallback_ungeocoded:
         raise HTTPException(400, "半径 R=0（关闭按距离跨站建边）时不允许开启无坐标同城回退")
     if (tree_prune_mode or "off").strip().lower() not in ("off", "live", "step"):
         raise HTTPException(400, "tree_prune_mode 必须为 off / live / step")
@@ -1739,6 +1793,19 @@ def _validate_search_params(date: str, max_legs: int, cross_extra: int,
     for m in (city_mode, from_city_mode, to_city_mode):
         if m is not None and m not in _CITY_MODES:
             raise HTTPException(400, "city_mode 必须为 single / name / string / mixed / all")
+    if cross_mode not in ("radius", "custom"):
+        raise HTTPException(400, "cross_mode 必须为 radius 或 custom")
+    if cross_station_mode is not None and cross_station_mode not in _CITY_MODES:
+        raise HTTPException(400, "cross_station_mode 必须为 single / name / string / mixed / all")
+    if cross_mode == "custom":
+        if not cross_stations and not str(cross_station_query or "").strip():
+            raise HTTPException(400, "自定义异站模式至少需要 1 个车站")
+        normalized_cross = {str(tc).strip().upper() for tc in (cross_stations or []) if str(tc).strip()}
+        if len(normalized_cross) > geo.MAX_CUSTOM_CROSS_STATIONS:
+            raise HTTPException(400, f"自定义异站模式最多选择 {geo.MAX_CUSTOM_CROSS_STATIONS} 个车站")
+        for tc in normalized_cross:
+            if not re.fullmatch(r"[A-Z0-9]+", str(tc).strip().upper()):
+                raise HTTPException(400, f"自定义异站车站码不合法：{tc}")
 
 
 # WHY: HTTP 默认必须带上限——两段换乘枚举不设限（深圳→广州实测 37.4 万条），全量 JSON 可达
@@ -1770,6 +1837,10 @@ def transfers(from_station: str, to_station: str, date: str,
               transit_proximity_m: int = geo.DEFAULT_TRANSIT_PROXIMITY_M,
               active_group_ids: str | None = None,
               fallback_ungeocoded: bool = False,
+              cross_mode: str = "radius",
+              cross_stations: str = "",
+              cross_station_query: str = "",
+              cross_station_mode: str | None = None,
               province_mode: str = "off",
               allow_provinces: str = "",
               exclude_provinces: str = "",
@@ -1786,14 +1857,23 @@ def transfers(from_station: str, to_station: str, date: str,
         fallback_ungeocoded=fallback_ungeocoded,
         province_mode=province_mode,
         min_wait=min_wait, max_wait=max_wait, limit=limit,
+        cross_mode=cross_mode,
+        cross_stations=_parse_cross_stations(cross_stations),
+        cross_station_query=cross_station_query,
+        cross_station_mode=cross_station_mode,
     )
     gids = _parse_group_ids(active_group_ids)
-    # WHY: 异站换乘/同城回退/枢纽半径全部建立在外部坐标与路网推断上，误差会直接变成
-    # “跨站换乘”的错误结论。地理判定在稳定之前默认关闭（见 db.geo_experimental），
-    # 只保留同一车站内换乘——那是纯时刻表推理，不依赖任何坐标。
+    custom_stations = _resolve_custom_cross_stations(
+        _parse_cross_stations(cross_stations), cross_station_query, cross_station_mode
+    ) if cross_mode == "custom" else []
+    # WHY: 异站换乘的半径/换乘组/同城回退/枢纽折价全部建立在外部坐标与路网推断上，误差会直接
+    # 变成“跨站换乘”的错误结论，地理判定在稳定之前默认关闭（见 db.geo_experimental）。
+    # 但 cross_mode=custom 的站集是用户显式勾选的封闭集合：不读坐标、不做半径扩张、不并入
+    # 未选车站，因此不受该闸门约束——否则“自定义异站选站”在默认配置下永远不可能生效。
     geo_ok = db.geo_experimental()
     if not geo_ok:
-        allow_cross_station = False
+        allow_cross_station = (allow_cross_station and cross_mode == "custom"
+                               and bool(custom_stations))
         cross_radius_km = 0.0
         transit_discount_on = False
         fallback_ungeocoded = False
@@ -1812,6 +1892,8 @@ def transfers(from_station: str, to_station: str, date: str,
         allow_provinces=allow_provinces,
         exclude_provinces=exclude_provinces,
         block_unknown_prov=block_unknown_prov,
+        cross_mode=cross_mode,
+        cross_stations=custom_stations,
     )
     if isinstance(res, dict):
         res["geo_experimental"] = geo_ok
@@ -1851,6 +1933,10 @@ class TransferSearchReq(BaseModel):
     transit_proximity_m: int = geo.DEFAULT_TRANSIT_PROXIMITY_M
     active_group_ids: list[int] | None = None
     fallback_ungeocoded: bool = False
+    cross_mode: str = "radius"
+    cross_stations: list[str] = []
+    cross_station_query: str = ""
+    cross_station_mode: str | None = None
     tree_prune_mode: str = "off"
     province_mode: str = "off"
     allow_provinces: list[str] | str = []
@@ -1916,8 +2002,10 @@ def _transfer_search_job(job_id: str, ev: threading.Event, body: TransferSearchR
     tree_mode = (body.tree_prune_mode or "off").strip().lower()
     eff_legs = _effective_max_legs(body.max_legs, body.include_stations, body.include_stations_mode)
     geo_ok = db.geo_experimental()
-    # 与 /api/transfers 同一口径：实验性地理关闭时，异站相关参数一律归零（不看客户端怎么传）
-    allow_cross = bool(body.allow_cross_station) and geo_ok
+    # 与 /api/transfers 同一口径：闸门关闭时归零的是依赖坐标的参数；
+    # cross_mode=custom 的站集由用户显式勾选、不需要坐标，因此仍可参与异站换乘。
+    custom_cross = body.cross_mode == "custom" and bool(body.cross_stations)
+    allow_cross = bool(body.allow_cross_station) and (geo_ok or custom_cross)
     cross_radius = body.cross_radius_km if geo_ok else 0.0
     transit_discount = bool(body.transit_discount_on) and geo_ok
     fallback_geo = bool(body.fallback_ungeocoded) and geo_ok
@@ -1957,6 +2045,8 @@ def _transfer_search_job(job_id: str, ev: threading.Event, body: TransferSearchR
             transit_proximity_m=body.transit_proximity_m,
             active_group_ids=group_ids,
             fallback_ungeocoded=fallback_geo,
+            cross_mode=body.cross_mode,
+            cross_stations=body.cross_stations,
             progress_cb=on_prog, cancel_event=ev, sub_cb=on_sub,
             tree_ctrl=ctrl,
             province_mode=body.province_mode,
@@ -2003,7 +2093,15 @@ def start_transfers(body: TransferSearchReq):
         tree_prune_mode=body.tree_prune_mode,
         province_mode=body.province_mode,
         min_wait=body.min_wait, max_wait=body.max_wait, limit=body.limit,
+        cross_mode=body.cross_mode,
+        cross_stations=body.cross_stations,
+        cross_station_query=body.cross_station_query,
+        cross_station_mode=body.cross_station_mode,
     )
+    if body.cross_mode == "custom":
+        body.cross_stations = _resolve_custom_cross_stations(
+            body.cross_stations, body.cross_station_query, body.cross_station_mode
+        )
     f_mode = body.from_city_mode or body.city_mode
     t_mode = body.to_city_mode or body.city_mode
     fstations = db.resolve_stations(body.from_station, body.expand_city, f_mode)
@@ -2391,10 +2489,29 @@ class PlanTicketsReq(BaseModel):
     legs: list[PlanLeg]
     fetch_styles: bool = False
     max_style_screens: int = MAX_PLAN_STYLE_SCREENS
+    mode: str = "both"
+    seat_types: list[str] = []
+    match_level: str = "standard"
 
 
 def _leg_ident(l: PlanLeg) -> tuple:
     return (l.train_no, l.from_telecode or l.from_name, l.to_telecode or l.to_name, l.date)
+
+
+PLAN_SEAT_CODES = {
+    "swz": "9", "tz": "P", "yxyz": "D", "zy": "M", "ze": "O",
+    "gr": "6", "rw": "4", "yw": "3", "rz": "2", "yz": "1", "wz": "WZ",
+    "ydw": "I", "edw": "J", "dwo": "D", "fwo": "F",
+}
+
+
+def _plan_seat_codes(seat_types: list[str] | None) -> str:
+    out = []
+    for seat in seat_types or []:
+        code = PLAN_SEAT_CODES.get(str(seat).strip())
+        if code and code not in out:
+            out.append(code)
+    return "".join(out)
 
 
 def _hm_slice(s: str | None) -> str:
@@ -2408,6 +2525,10 @@ def _hm_slice(s: str | None) -> str:
 
 @app.post("/api/plan_tickets")
 def plan_tickets(body: PlanTicketsReq):
+    if body.mode not in ("tickets", "prices", "both"):
+        raise HTTPException(400, "mode 必须为 tickets / prices / both")
+    if body.match_level not in ("loose", "standard", "strict"):
+        raise HTTPException(400, "match_level 必须为 loose / standard / strict")
     # WHY: 每个行程段都会落到 crawler 的限速队列上，数百段会在 SQL 变量上限前先把任务拖成小时级，
     # 因此显式限制单次提交的段数（前端一页最多 50 个方案 × 5 段，远低于此上限）。
     if len(body.legs) > 300:
@@ -2453,13 +2574,16 @@ def plan_tickets(body: PlanTicketsReq):
         job_id,
         _plan_tickets_job,
         args=(job_id, ev, legs),
-        kwargs={"fetch_styles": bool(body.fetch_styles), "max_style_screens": max_sc},
+        kwargs={"fetch_styles": bool(body.fetch_styles), "max_style_screens": max_sc,
+                "mode": body.mode, "seat_types": body.seat_types, "match_level": body.match_level},
     )
     return {"job_id": job_id, "legs": len(legs)}
 
 
 def _plan_tickets_job(job_id: str, ev: threading.Event, legs: list[dict],
-                      fetch_styles: bool = False, max_style_screens: int = MAX_PLAN_STYLE_SCREENS):
+                      fetch_styles: bool = False, max_style_screens: int = MAX_PLAN_STYLE_SCREENS,
+                      mode: str = "both", seat_types: list[str] | None = None,
+                      match_level: str = "standard"):
     crawler.set_cancel_event(ev)
     try:
         today = db.cn_today().isoformat()
@@ -2474,6 +2598,9 @@ def _plan_tickets_job(job_id: str, ev: threading.Event, legs: list[dict],
             if l.get("train"):
                 train_codes.setdefault(l["train_no"], l["train"])
         style_map = transfer._style_map()
+        query_tickets = mode in ("tickets", "both")
+        query_prices = mode in ("prices", "both")
+        selected_seat_codes = _plan_seat_codes(seat_types)
 
         # 若调用方未传入 depart/arrive（如旧接口直调），从本地时刻表/大屏补出物理时刻用于跨号匹配
         db_sched: dict[tuple[str, str, str], tuple[str, str]] = {}
@@ -2608,6 +2735,10 @@ def _plan_tickets_job(job_id: str, ev: threading.Event, legs: list[dict],
                 if r:
                     res["seats"] = json.loads(r["seats"] or "{}")
                     res["can_web_buy"] = r["can_web_buy"]
+                    res["seat_statuses"] = {
+                        seat: transfer.classify_seat_status(res["seats"], res["can_web_buy"], seat, match_level)
+                        for seat in res["seats"]
+                    }
                     # WHY: tickets 自身也带 fetched_at（写入时刻判序用），JOIN 列必须改名，
                     # 否则 sqlite3.Row 的同名列按首个取值会退化成空串。
                     ts = (r.get("raw_fetched_at") or r.get("fetched_at")
@@ -2727,30 +2858,36 @@ def _plan_tickets_job(job_id: str, ev: threading.Event, legs: list[dict],
                         by_sched.setdefault((f, t, d, r["start_time"], r["arrive_time"]), []).append(r)
             return tk_map, by_code, by_sched
 
-        _job_update(job_id, phase="tickets", total=len(pairs))
-        for f, t, d in pairs:
-            if ev.is_set():
-                _job_update(job_id, result=build_out(load_tk(done_pairs), False), status="cancelled")
-                return
-            _job_update(job_id, current=f"余票 {_fmt_station(tc_name.get(f), f)}→{_fmt_station(tc_name.get(t), t)} ({d})")
-            # 已过去的日期不再实时查询，仅用已入库缓存
-            ok = True
-            if d >= today:
-                try:
-                    crawler.crawl_tickets(f, t, d)
-                except CrawlCancelled:
+        if query_tickets:
+            _job_update(job_id, phase="tickets", total=len(pairs))
+            for f, t, d in pairs:
+                if ev.is_set():
                     _job_update(job_id, result=build_out(load_tk(done_pairs), False), status="cancelled")
                     return
-                except Exception as e:
-                    ok = False
-                    failed_pairs[(f, t, d)] = str(e)
-                    _job_append(job_id, "errors",
-                                f"余票 {_fmt_station(tc_name.get(f), f)}→{_fmt_station(tc_name.get(t), t)} {d}: {e}")
-            if ok:
-                done_pairs.add((f, t, d))
-            _job_inc(job_id, "done")
+                _job_update(job_id, current=f"余票 {_fmt_station(tc_name.get(f), f)}→{_fmt_station(tc_name.get(t), t)} ({d})")
+                # 已过去的日期不再实时查询，仅用已入库缓存
+                ok = True
+                if d >= today:
+                    try:
+                        crawler.crawl_tickets(f, t, d)
+                    except CrawlCancelled:
+                        _job_update(job_id, result=build_out(load_tk(done_pairs), False), status="cancelled")
+                        return
+                    except Exception as e:
+                        ok = False
+                        failed_pairs[(f, t, d)] = str(e)
+                        _job_append(job_id, "errors",
+                                    f"余票 {_fmt_station(tc_name.get(f), f)}→{_fmt_station(tc_name.get(t), t)} {d}: {e}")
+                if ok:
+                    done_pairs.add((f, t, d))
+                _job_inc(job_id, "done")
+        else:
+            _job_update(job_id, phase="cache", total=len(pairs), done=len(pairs), current="仅查询价格，使用本地余票/站序缓存")
 
         maps = load_tk(pairs)
+        if not query_prices:
+            _job_update(job_id, result=build_out(maps, query_tickets), phase="done", status="done")
+            return
         need = {}
         for l in legs:
             r = find_tk(maps, l)
@@ -2768,7 +2905,7 @@ def _plan_tickets_job(job_id: str, ev: threading.Event, legs: list[dict],
             if db.rows("SELECT 1 FROM prices WHERE train_no=? AND from_station_no=? AND to_station_no=? AND train_date=? LIMIT 1",
                        (pno, fno, tno, l["date"])):
                 continue
-            need.setdefault((pno, fno, tno, l["date"]), (r["seat_types"] if r else "") or "")
+            need.setdefault((pno, fno, tno, l["date"]), selected_seat_codes or (r["seat_types"] if r else "") or "")
 
         # 余票阶段结束先回传一次结果，界面可立即展示席别余票与内嵌票价
         _job_update(job_id, result=build_out(maps, True))

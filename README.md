@@ -90,6 +90,15 @@ python init_crawl.py             # 站名表 → 全部车站大屏 → 全部�
 
 > **当前发布包状态：源码已更新，现有 Windows EXE / Termux ZIP 尚未重建，可能不包含最新功能；使用旧包时请以源码和本文档为准。**
 
+### 1.4 导入其他 rail.db
+
+「导入数据」页支持上传其他 SQLite 数据库，并提供两种模式：
+
+- **增量合并**：保留本地独有业务数据；导入库冲突行覆盖本地行。大屏按站日、时刻表按车次日整份替换，明确为空的大屏也会清除旧车次；`raw_payloads` 追加并仅重映射本次导入行的 `raw_id`，避免与本地已有留档 ID 碰撞。
+- **完全覆盖业务数据**：替换车站、大屏、时刻表、余票、票价和原始留档；导入前在写锁内自动生成 `data/backups/rail-before-import-*.db`，备份与源库均执行 SQLite 完整性检查。
+
+两种模式都保留本地换乘组、站对、设置和人工地理/设施覆盖；完全覆盖时，源库已不存在的受保护本地车站也会保留。源数据库先校验必需表/列（含大屏覆盖表与 `raw_id`）和外键，失败则事务回滚，不影响原库。
+
 ---
 
 ## 2. 目录结构 [概念]
@@ -105,7 +114,7 @@ app/
   importer.py        留档(raw_payloads) + 解析 + 入库（爬虫与手动导入共用）
   db.py              SQLite 连接/事务/建表/车站与城市解析/换乘组与站对规则/设置
   geo.py             方案 C 地理邻接索引（0.5° 动态空间格网）、连续单调计价、3 档重轨邻近减时、合规抓取与质检
-  transfer.py        换乘搜索引擎（A 大屏 / B 时刻表 / C 余票 / D 多程，含地理半径+5 层优先级异站模型）
+  transfer.py        换乘搜索引擎（A 大屏 / B 时刻表 / C 余票 / D 多程，含地理半径/自定义站集+5 层优先级异站模型）
   fare.py            本地票价估算 + 用实际票价反推费率校准
 static/
   index.html         前端单页（换乘搜索 / 异站与地理 / 爬取数据 / 车站大屏 / 导入数据 / 数据浏览 / 显示设置 七个页签）
@@ -520,6 +529,7 @@ python3 crawl_geo_coords.py --audit-only        # 仅离线运行多维质检与
   3. `active_group`（启用中的自定义换乘组）：同组两站强制连通，`full_mesh` 模式下额外加时保底 `≥5m`（`hub_star` 仅中心枢纽 ↔ 成员站连通）；
   4. `radius`（物理直线距离半径 `0 ≤ cross_radius_km ≤ 100`）：仅接纳 `coord_status IN ('ok','verified')` 车站（**自动隔离 `suspect`/`missing`**），且每站邻近最多保留距其最近的 **Top-25**（`MAX_RADIUS_NEIGHBORS=25`）——若发生截断，响应标注 `radius_truncated=True` 并在 UI 提示收窄半径；
   5. `fallback`（无坐标旧版同城兜底，**默认关闭 `fallback_ungeocoded=False`**）：开启后**仅对至少一端无可用坐标的同城站对**以固定 `+90m`（`FALLBACK_FIXED_EXTRA_MIN`）回退，并标 `is_fallback=True`；**当 `R=0` 时接口直接返回 HTTP 400 拒绝同时开启回退**（防误以为零半径禁绝异站却仍暗自连同城）。当站表 `ok` 覆盖率 `≥98%` 或回退命中过多时，响应附带 `fallback_impact.auto_disable_recommended` 劝关提示。
+- **自定义异站模式（`cross_mode="custom"`）**：`cross_stations` 是封闭车站集（最多 30 站），也可由 `cross_station_query + cross_station_mode` 按同一套五档规则解析；只有集合内车站能参与换乘，未选车站不会通过半径、换乘组、allow 或回退偷偷并入。集合仅 1 站时只保留该站同站换乘；多站时可跨城市组合，仍按实际站间距离或固定模式加时。优先级为 `block > allow > custom`，`allow` 只调整集合内站对加时；半径、活跃换乘组和无坐标回退在自定义模式下关闭。
 - **单调连续距离计价与 3 档重轨邻近减时（`cross_time_mode="smart"` 默认 vs `"fixed"`）**：
   - `fixed` 模式：按传统固定 `cross_extra`（默认 +60 分钟）；
   - `smart` 模式：基于 `DISTANCE_TIER_BREAKPOINTS` `(0,3]→25–32m`, `(3,10]→32–48m`, `(10,20]→48–65m`, `(20,35]→65–85m`, `(35,100]→85–125m` 半开区间连续线性插值得到 `base_extra`，**若任一端为大型枢纽（`is_major_hub=1` 或在 `DEFAULT_MAJOR_HUB_NAMES`）加 `hub_extra=+5m`**，再按 `_round_half_up`（半入整舍，保证对整数平移不变）计算最终额外加时：
@@ -564,7 +574,7 @@ python3 crawl_geo_coords.py --audit-only        # 仅离线运行多维质检与
 2. 无真实票价 → `fare.estimate` 得 `price_est`（估算区间）。
 3. 查 `_seat_map`（train_no+OD+日期）得 `seats`/`can_web_buy`。
 
-> 修改换乘行为的关键参数：`min_wait/max_wait/cross_extra`（固定模式默认 +60）、`cross_radius_km`（默认 20km，上限 100km）、`cross_time_mode`（`smart`/`fixed`）、`transit_discount_on`/`transit_discount_min`/`transit_proximity_m`、`fallback_ungeocoded`（默认 `False`）；`geo.py` 中的 `DISTANCE_TIER_BREAKPOINTS`/`RAIL_TRANSIT_CITIES`/`CROSS_CITY_TRANSIT_ZONES`/`MAX_RADIUS_NEIGHBORS`；`transfer.py` 中的 `PRUNE_PRESETS`、`DETOUR_FLOOR_MIN`、`SAFE_WAIT_MIN`、`MAX_TIMETABLES`。
+> 修改换乘行为的关键参数：`min_wait/max_wait/cross_extra`（固定模式默认 +60）、`cross_mode`（`radius`/`custom`）、`cross_stations` / `cross_station_query` / `cross_station_mode`、`cross_radius_km`（默认 20km，上限 100km）、`cross_time_mode`（`smart`/`fixed`）、`transit_discount_on`/`transit_discount_min`/`transit_proximity_m`、`fallback_ungeocoded`（默认 `False`）；`geo.py` 中的 `DISTANCE_TIER_BREAKPOINTS`/`RAIL_TRANSIT_CITIES`/`CROSS_CITY_TRANSIT_ZONES`/`MAX_RADIUS_NEIGHBORS`/`MAX_CUSTOM_CROSS_STATIONS`；`transfer.py` 中的 `PRUNE_PRESETS`、`DETOUR_FLOOR_MIN`、`SAFE_WAIT_MIN`、`MAX_TIMETABLES`。
 
 ### 6.6 缓存与过期策略
 
@@ -698,14 +708,15 @@ python3 crawl_geo_coords.py --audit-only        # 仅离线运行多维质检与
 1. 入参 `legs[]`（train_no/date/from_telecode/to_telecode/from_name/to_name），按
    `_leg_ident` 去重，生成 `key = "train_no|from|to|date"`（与前端 `legKey()` 完全一致）。
 2. `service_check='not_running'` 的行程段直接跳过；若请求中全部行程段均不开行则返回 HTTP 400，不创建查询任务。
-3. 对每个唯一 OD+日期：**日期 >= 今天**才实时 `crawl_tickets`（过去日期只用缓存）。
-4. 从入库 tickets 取余票；station_no 优先用 tickets 的 `from/to_station_no`，缺失用 `sno` 回填。
+3. `mode` 可为 `both / tickets / prices`：仅余票模式不请求票价，仅价格模式不请求余票；`seat_types` 多选后合并为一次 12306 席位码串（如二等座+一等座 → `OM`），不为每个席位单独发请求。
+4. 余票阶段对每个唯一 OD+日期：**日期 >= 今天**才实时 `crawl_tickets`（过去日期只用缓存）。station_no 优先用 tickets 的 `from/to_station_no`，缺失用 `sno` 回填。
    匹配先用 `train_no` 精确；miss 时按「车次数字部分 + 同区间 + 同日期」兜底（`find_tk`）。
    WHY：2026-11-25 乘车日起国铁把普速车次头改为 V 等（K1068→V1068），`train_no` 同步变，
    旧头方案查不到实时余票；数字部分改头中不变，同数字多行按"最后爬取为准"取 id 最大行。
    兜底命中且车次名不同时会输出 `live_train`（票价/`crawl_price` 也改用实时 `train_no` 对齐）。
-5. 票价：已有缓存跳过，否则 `crawl_price`（同样仅未来日期）。
-6. 输出 `result[key] = {seats, can_web_buy, prices:[{seat,price}], live_train?}`；无余票或失败则 `error`。
+5. 票价阶段：已有缓存跳过，否则 `crawl_price`（同样仅未来日期）。
+6. `match_level` 可为 `loose / standard / strict`。席别状态按证据优先判定为 `available / waitlist / not_waitlist / unknown`：显式“有/数量”优先，其次显式“候补/不可候补/停售”；宽松模式才允许用“无票 + 可网购”推测候补，严格模式不借用 `can_web_buy`。
+7. 输出 `result[key] = {seats, can_web_buy, seat_statuses, prices:[{seat,price}], live_train?}`；无余票或失败则 `error`。
 
 > 前端 `autoQuery()` 取**当前页**（`sortPlans(filterPlans(...)).slice((page-1)*size, page*size).filter(!departed)`）的行程段，过滤 `service_check='not_running'` 后 POST 轮询，`applyTickets()` 按 key 回填。切换排序/筛选/翻页会 `refreshAutoQuery()` 防抖 900ms 重查。
 
@@ -745,7 +756,8 @@ python3 crawl_geo_coords.py --audit-only        # 仅离线运行多维质检与
 | `POST /api/train_aliases/learn?dry_run=` | 扫描库内数据学习 1:1 改号映射（`dry_run=true` 只预览） |
 | `POST /api/crawler/reset` | 重置 12306 会话与动态查询 URL |
 | `POST /api/import` | 手动导入原始文本（可指定 api_type 与 ctx） |
-| `POST /api/import/file` | 上传文件导入 |
+| `POST /api/import/file` | 上传 JSON/JS/TXT 原始响应导入 |
+| `POST /api/import/rail_db?mode=merge|replace` | 上传其他 rail.db；增量合并或完全覆盖业务数据，保留本地规则并自动备份 |
 | `POST /api/crawl/stations` | 抓站名表 |
 | `POST /api/crawl/station_trains` | 抓单站大屏 `{station,date}` |
 | `POST /api/crawl/station_trains/batch` | 串行刷新最多 50 站大屏 `{telecodes:[...],date}` → job，支持进度/取消 |
@@ -766,9 +778,9 @@ python3 crawl_geo_coords.py --audit-only        # 仅离线运行多维质检与
 | `GET /api/tickets?from_station=&to_station=&date=` | 浏览余票（批量附带匹配实测票价 `prices`/`price_date`/`price_stale`） |
 | `GET /api/prices?train_no=` | 浏览票价 |
 | `DELETE /api/cache` | 清理过期数据与内存缓存（`?before_date=必填&include_raw=`） |
-| `GET /api/transfers?...` | 同步换乘搜索（见 §6 参数，含 `cross_radius_km`/`cross_time_mode`/`transit_*`/`active_group_ids`/`fallback_ungeocoded`） |
+| `GET /api/transfers?...` | 同步换乘搜索（见 §6 参数，含 `cross_mode`/`cross_stations` 或 `cross_station_query`/`cross_station_mode`、`cross_radius_km`/`cross_time_mode`/`transit_*`/`active_group_ids`/`fallback_ungeocoded`） |
 | `POST /api/transfers/start` | 异步换乘搜索 → job（支持进度查询与中断） |
-| `POST /api/plan_tickets` | 方案实时查价/余票 → job |
+| `POST /api/plan_tickets` | 方案实时查价/余票 → job；`mode=both/tickets/prices`、`seat_types[]`、`match_level=loose/standard/strict` |
 | `GET /api/geo/status` | 站坐标覆盖率（`ok`/`verified`/`suspect`/`missing`）、重轨停靠站总数与断点状态 |
 | `GET /api/geo/stations?status=&q=&limit=` | 按坐标状态（如 `suspect`/`missing`/`ok`/`verified`）分页浏览车站维护列表 |
 | `POST /api/geo/station/{telecode}` | 人工更新/校准车站坐标与 `is_major_hub`/`transit_zone_id`/`verified` 状态并自动重算重轨邻近度 |
@@ -807,13 +819,13 @@ python3 crawl_geo_coords.py --audit-only        # 仅离线运行多维质检与
 - `filterPlans`：统一后置本地过滤（即时生效、不重跑图搜索）——只含/排除车型头（`#s-inc-pfx`/`#s-exc-pfx`）、车次包含（`#s-filter`）、必经/排除换乘站（`#s-inc-tst` + `#s-inc-mode` OR/AND、`#s-exc-tst`，利用响应附带的 `station_cities` 与 `city_suffix_stations` 复现精确站名/城市匹配）、三态异站过滤（`only_cross` 时 `same='0'`）、席位（`#s-seat`）、出发到达时间、`#s-hide-fallback`/`#s-hide-suspect` 等。
   （"直达 0"通常是开了"仅换乘"、"同/异站换乘"或"必经换乘站"筛选所致，非 bug。）
 - 剪枝与指定枢纽收窄（搜前）：`#s-prune` 提供均衡 / 严格 / 高度宽松 / 无限制（仅防死循环） / 自定义五种策略，`#s-hub-only` 与 `#s-hubs`（可点「填入省会+大枢纽预设」自由增删）控制搜前仅经指定枢纽换乘；`#s-prune-panel` 仅保留纯数值/图参数（束宽 0=不限、总历时 0=不限、绕行倍率、异站分支、支配剪枝），不再混入后置过滤框。`pruneDiagHtml` 按需提供扩展 3 程、放宽至高度宽松/无限制、关闭仅枢纽重搜，以及一键 `清除后置筛选`（0ms 本地生效）。
-- **方案 C 异站透明账本与告警**：`#s-cross-drawer` 内集成物理搜寻半径预设（0 / 10 / 20 / 35 / 50 / 100 km）、计价模式（智能连续+重轨减时 / 固定 `+Xm`）、3 档重轨估算减时开关与邻近阈值（默认 1500m）、无坐标回退复选框（**默认关闭**；当 `R=0` 时联动禁用，开启时触发琥珀色低置信提示；当 `ok>=98%` 时展示劝关提醒）与已启用换乘组多选标签。结果顶栏按需告警 `radius_truncated`（单站超 25 个邻近截断）与 `zero_override_active`（0m 强控规则放宽了 BFS 下界）；桌面端与手机端方案卡片统一渲染 `transferLedgerHtml`，就地展开 `基础 Xm + 枢纽 Ym - 重轨估算 Zm = 有效 Wm` 与规则来源徽标（规则/换乘组/半径+距离/低置信回退）。
+- **方案 C 异站透明账本与告警**：`#s-cross-drawer` 内集成 `#s-cross-station-mode` 两档候选模式：默认“地理半径”保留物理搜寻半径预设（0 / 10 / 20 / 35 / 50 / 100 km）、计价模式（智能连续+重轨减时 / 固定 `+Xm`）、3 档重轨估算减时开关与邻近阈值（默认 1500m）、无坐标回退复选框（**默认关闭**；当 `R=0` 时联动禁用，开启时触发琥珀色低置信提示；当 `ok>=98%` 时展示劝关提醒）与已启用换乘组多选标签；“自定义五档选站”复用 OD 控制器 `#s-xcross-*`，支持跨城市混合点选、偏好回载和最多 30 站，单选①时仅该站同站换乘。结果顶栏按需告警 `radius_truncated`（单站超 25 个邻近截断）与 `zero_override_active`（0m 强控规则放宽了 BFS 下界）；桌面端与手机端方案卡片统一渲染 `transferLedgerHtml`，就地展开 `基础 Xm + 枢纽 Ym - 重轨估算 Zm = 有效 Wm` 与规则来源徽标（规则/换乘组/半径+距离/自定义/低置信回退）。
 - **日期、双端视图与动态席位设置（`#tab-display`）**：所有查询/爬取日期输入项默认取北京时间**明天（+1 天）**（缓存清理基线维持今天避免误清）。结果区支持**国铁 12306 网页多列席别表格**与**铁路 12306 手机紧凑卡片**切换/自适应（`viewMode`）；第 6 页签「显示设置」支持配置：
   - **整页无数据冷门席位自动折叠**（`foldEmpty`）及手动单席位隐藏（支持在结果栏一键临时展开全部列）；
   - **互斥席位合并**（预设 `硬座-二等座`、`软座-一等座`、`动卧-二等卧(硬卧)`、`高级软卧-商务座` 及自定义合并），其中 **`商务座` 与 `特等座` 强制拆分为独立席位**；`KNOWN_COEXIST_PAIRS` 与 `computeEffectiveColumns()` 双重防线会在配置与渲染阶段拦截或自动拆分任何同车并存的席位组合。
 - `autoQuery()`：`sortPlans(filterPlans(...)).slice((page-1)*size, page*size).filter(!departed)` → flatMap 腿 →
   `POST /api/plan_tickets` → `pollPlanJob` → `applyTickets` 按 key 回填真实价/余票。
-- `refreshAutoQuery()`：排序/筛选/翻页变化后防抖 900ms 重查（仅勾选"自动查询票价/余票"时）。
+- `#s-query-mode` 拆分“余票+价格 / 仅余票 / 仅价格”；`#s-seat-options` 多选席位，`#s-status-*` 多选有票/可候补/不可候补/未知，`#s-status-level` 选择宽松/标准/严格。状态筛选中，所选席位为 OR、每一程都须至少一个席位命中；未选席位时检查该程全部已返回席别。`refreshAutoQuery()` 在排序/筛选/翻页变化后防抖 900ms 重查（仅勾选"自动查询票价/余票"时）。
 - **卧铺铺位展示**：硬卧显示上铺/中铺/下铺，软卧显示上铺/下铺。12306 公开余票与票价接口只提供 `yw/rw` 席别总余票和总价，未提供逐铺位实时数量/价格，因此铺位行明确显示“接口未提供”，不按固定差价推算、不复制席别总价冒充铺位价。
 - 时刻表与票价展开：`toggleTT`/`renderTT`/`ttTable`（升级为纵向圆点时间线 `●──○──●`，自动淡化上/下车之外经停站）与 `togglePriceRow`/`priceDrawerHtml`（见 §9）。
 - **异站与地理独立工作台（`#tab-geo`）与爬取页（`#tab-crawl`）**：
@@ -879,6 +891,7 @@ python3 crawl_geo_coords.py --audit-only        # 仅离线运行多维质检与
 16. **智能计价必须用半入整舍 `_round_half_up`**：Python 内置 `round()` 是银行家偶舍入，在 `.5` 边界会导致 `round(base + hub) - round(base) != hub`（如 `28.5→28` 而 `33.5→34`），破坏 `base_extra + hub_extra - transit_discount == effective_extra` 账本恒等式与单调性；改 `geo.py` 时务必保持 `_round_half_up` + `3→8km` 前缀上包络。
 17. **默认关闭 `fallback_ungeocoded` 且与 `R=0` 互斥**：旧版仅靠 `city` 列绑定换乘正是万州北↔重庆北等百公里行政边界误连的根源，迁移期默认保持 `False`；且 `_validate_search_params` 在 `cross_radius_km == 0` 时禁止同时开启回退（HTTP 400）。
 18. **`init_db()` 旧库升库必须“先加列、再建索引”**：`SCHEMA` 常量里禁止放引用新地理列（`coord_status`/`coord_grid`/`transit_zone_id`）的索引；所有新增列索引须写在 `db.init_db()` 执行完 `ALTER TABLE` 迁移之后，保证携带历史数据的 `data/rail.db` 无痛升级。
+19. **旧库累计里程可能是文本**：SQLite `INTEGER` 列在旧库或外部导入中可能实际存入 `'2240'` 这类文本。`transfer._distance_value()` 必须在读取时统一转整数，不能直接对里程做减法，否则查票富化会报 `str - str`。
 
 ---
 
@@ -902,3 +915,19 @@ python3 crawl_geo_coords.py --audit-only        # 仅离线运行多维质检与
   指纹反查出请求里残留的"搜索只含车型头 = Z,D"，算出的 `自定义规则 447115` 与截图逐位相同——
   三明北→南平市 的车次全是 G 字头，被白名单剪光，只剩 D 字头经莆田。根因是折叠的文本筛选，
   不是算法或数据问题；这也催生了 §11/§12 那两处可发现性改动。
+
+---
+
+## 14. 离线交接约定 [概念]
+
+用户可能长期离线开发。说出“需要离线总结”“总结当前未完成或有问题的东西”或类似指令时，输出必须以**未完成事项**为主：
+
+1. 一句话现状：分支、提交、工作树、测试、服务残留、发布包状态。
+2. 未完成事项：优先级、当前进度、还差什么、下一步、验收标准。
+3. 已知问题与风险：只列仍存在或未复测项。
+4. 未验收内容：区分代码完成、单测通过、浏览器/真机/EXE/ZIP/性能验收。
+5. 阻塞点：现象、原因、恢复条件。
+6. 下一步顺序与可执行命令。
+7. 可直接复制的离线提示词。
+
+已完成内容只保留最近一次交接后的增量，不长篇复述历史；输出前必须实际检查 `git status`、任务列表、测试、端口和 README 发布包提示。完整执行规则见 `AGENTS.md` 的「离线交接」。

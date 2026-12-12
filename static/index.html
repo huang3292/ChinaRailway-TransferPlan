@@ -529,7 +529,10 @@ button.drawer-btn .cnt{display:inline-block;background:var(--blue);color:#fff;bo
         <select id="s-size"><option>20</option><option selected>50</option><option>100</option><option>200</option></select></div>
       <div style="flex:2;min-width:220px;padding-top:16px;display:flex;flex-wrap:wrap;gap:10px 16px;align-items:center">
         <label class="chk-inline"><input type="checkbox" id="s-online"> 在线模式（搜索前实时抓取）</label>
-        <label class="chk-inline"><input type="checkbox" id="s-live"> 自动查询票价/余票</label>
+        <label class="chk-inline"><input type="checkbox" id="s-live"> 自动查询</label>
+        <label class="chk-inline">查询内容
+          <select id="s-query-mode" style="width:auto;padding:3px 6px;font-size:12px"><option value="both">余票 + 价格</option><option value="tickets">仅余票</option><option value="prices">仅价格</option></select>
+        </label>
         <label class="chk-inline" title="仅对当前页仍缺车底型号(如CRH1A/CR400BF)的车次按出发站去重补查大屏（单批最多6站，已入库站日不重查）"><input type="checkbox" id="s-auto-style" checked> 补查车型</label>
         <label class="chk-inline" title="依据站序拓扑与整车经停推算物理铁路线：仅确定模式只标绝对把握线路（如合福高铁），含候选模式对共廊直达显示如 杭深/龙厦/甬广?">运行铁路
           <select id="s-line-mode" style="width:auto;padding:3px 6px;font-size:12px">
@@ -568,8 +571,40 @@ button.drawer-btn .cnt{display:inline-block;background:var(--blue);color:#fff;bo
       </div>
       <div class="toolbar-note"><span class="toolbar-warn">异站、地理、换乘组与站对规则均为实验性功能，结果不确保可用。</span></div>
       <div class="toolbar-note" id="s-geo-gate-note" style="display:none">
-        <span class="toolbar-warn">异站换乘（地理判定）当前已关闭：服务端只搜同站换乘。开启后才会按物理半径/换乘组生成跨站方案。</span>
+        <span class="toolbar-warn" id="s-geo-gate-text">异站换乘（地理判定）当前已关闭：服务端只搜同站换乘。开启后才会按物理半径/换乘组生成跨站方案。</span>
         <button type="button" class="mini" id="s-geo-enable" style="margin-left:8px">开启实验性地理</button>
+      </div>
+      <div id="s-cross-custom-area" style="margin-top:10px;padding:10px;border:1px solid var(--border-light);border-radius:6px">
+        <div class="row" style="align-items:flex-end">
+          <div style="flex:0 0 220px"><label for="s-cross-station-mode">异站候选模式</label>
+            <select id="s-cross-station-mode"><option value="radius">地理半径（默认）</option><option value="custom">自定义五档选站</option></select></div>
+          <div id="s-cross-mode-hint" style="font-size:12px;color:var(--muted);padding-bottom:6px">按物理半径搜索附近车站；可叠加启用换乘组与站对规则。</div>
+        </div>
+        <div id="s-cross-custom-box" style="display:none">
+        <div class="od-box" style="margin-top:10px">
+          <div class="od-hd">
+            <label for="s-xcross">允许换乘的车站（可跨城市混合多选）</label>
+            <select id="s-xcross-mode" class="od-mode" title="①仅该站：只允许在该站同站换乘；②城市名站；③城市+字样；④混合多选，可同时加入不同城市车站；⑤全市所有站。">
+              <option value="single">① 仅该站</option>
+              <option value="name">② 城市名站</option>
+              <option value="string">③ 城市+字样</option>
+              <option value="mixed" selected>④ 混合多选</option>
+              <option value="all">⑤ 全市所有站</option>
+            </select>
+          </div>
+          <div id="s-xcross-inputs" class="od-inputs">
+            <div class="od-ac-wrap"><input id="s-xcross" placeholder="搜站名或城市点击累加…"></div>
+            <div id="s-x-str-wrap" class="od-str-wrap" style="display:none"><input id="s-x-str" placeholder="站名字样，如：延平" title="筛选该城市中含此字样的车站，多关键词可逗号分隔"></div>
+          </div>
+          <div id="s-xcross-chips-box" class="od-chips-box" style="display:none">
+            <span id="s-xcross-chips" class="od-chips"></span>
+            <div class="od-ac-wrap"><input id="s-xcross-mix" class="od-mix-inp" placeholder="搜站名或城市点击累加…"></div>
+            <button type="button" id="s-xcross-clr" class="od-chips-clr" style="display:none" title="清空已选">清空</button>
+          </div>
+          <div id="s-xcross-preview" class="od-preview"></div>
+        </div>
+        <div class="toolbar-note" style="margin-top:6px">自定义模式是封闭站集：只允许所选车站参与换乘；选①单站时仅该站同站换乘。跨城市组合仍按实际站间距离计算加时，≤20 分钟会标注极限换乘。</div>
+        </div>
       </div>
       <div class="row">
         <div style="flex:1.6;min-width:250px">
@@ -590,7 +625,7 @@ button.drawer-btn .cnt{display:inline-block;background:var(--blue);color:#fff;bo
 
       <div id="s-cross-config-area" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--border-light)">
         <div class="row">
-          <div style="flex:1.3;min-width:220px">
+          <div id="s-radius-box" style="flex:1.3;min-width:220px">
             <label for="s-radius">物理搜索半径 R(km, 0–100)</label>
             <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
               <input id="s-radius" type="number" step="0.5" min="0" max="100" value="20" style="width:82px;flex:0 0 82px">
@@ -629,7 +664,7 @@ button.drawer-btn .cnt{display:inline-block;background:var(--blue);color:#fff;bo
           <label class="chk-inline" id="s-fallback-wrap" title="仅对缺失坐标的车站回退同名城市硬绑定并固定加时 90m；默认关闭以避免远郊站跨百公里误连"><input type="checkbox" id="s-fallback"> 无坐标旧版同城回退(+90m)</label>
           <span id="s-fallback-badge" class="toolbar-warn" style="display:none;font-size:11px;padding:1px 6px"></span>
         </div>
-        <div style="margin-top:8px;display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <div id="s-groups-row" style="margin-top:8px;display:flex;align-items:center;gap:8px;flex-wrap:wrap">
           <span style="font-size:12px;color:var(--muted);font-weight:500">启用换乘组：</span>
           <div id="s-groups-box" class="grp-pills"><span class="hint" style="margin:0">暂无已建换乘组（可在「异站与地理」页新建）</span></div>
         </div>
@@ -646,8 +681,17 @@ button.drawer-btn .cnt{display:inline-block;background:var(--blue);color:#fff;bo
         <div><label for="s-inc-pfx">只含车型头（搜前条件）</label><input id="s-inc-pfx" placeholder="如 G,D,C（全程仅限）" title="组内任一 token 命中(OR)，但全程每一程都须命中；与其它条件组之间为 AND"></div>
         <div><label for="s-exc-pfx">排除车型头（搜前条件）</label><input id="s-exc-pfx" placeholder="如 S,K（含即排除）" title="任一程命中任一 token 即排除(OR)；与其它条件组之间为 AND"></div>
         <div><label for="s-filter">车次包含（即时过滤）</label><input id="s-filter" placeholder="如 Z126 或 G,D（任一程命中）" title="任一程命中任一 token 即保留(OR)；与其它条件组之间为 AND"></div>
-        <div style="flex:0 0 145px"><label for="s-seat">席位（按已查余票）</label>
-          <select id="s-seat"><option value="">不限</option><option value="swz">商务座</option><option value="tz">特等座</option><option value="yxyz">优选一等</option><option value="zy">一等座</option><option value="ze">二等座</option><option value="rw">软卧/一等卧</option><option value="yw">硬卧/二等卧</option><option value="rz">软座</option><option value="yz">硬座</option><option value="wz">无座</option><option value="srrb">动卧</option></select></div>
+        <div style="flex:1;min-width:260px"><label>席位（可多选，按已查余票）</label>
+          <input type="hidden" id="s-seat">
+          <div id="s-seat-options" style="display:flex;flex-wrap:wrap;gap:4px 10px;max-height:76px;overflow:auto"></div></div>
+        <div style="flex:0 0 330px"><label for="s-status-level">余票状态筛选</label>
+          <div style="display:flex;flex-wrap:wrap;gap:4px 10px;align-items:center">
+            <label class="chk-inline"><input type="checkbox" id="s-status-available" value="available"> 有票</label>
+            <label class="chk-inline"><input type="checkbox" id="s-status-waitlist" value="waitlist"> 可候补</label>
+            <label class="chk-inline"><input type="checkbox" id="s-status-not-waitlist" value="not_waitlist"> 不可候补</label>
+            <label class="chk-inline"><input type="checkbox" id="s-status-unknown" value="unknown"> 未知</label>
+            <select id="s-status-level" style="width:auto;padding:3px 6px;font-size:12px" title="宽松：无票+可网购可推测候补；标准：只认显式候补；严格：只认席别显式状态"><option value="loose">宽松</option><option value="standard" selected>标准</option><option value="strict">严格</option></select>
+          </div></div>
       </div>
       <div class="row" style="margin-top:8px">
         <div style="flex:0 0 215px"><label>出发时间（即时过滤）</label>
@@ -1125,6 +1169,16 @@ button.drawer-btn .cnt{display:inline-block;background:var(--blue);color:#fff;bo
     </div>
     <div class="msg" id="i-msg"></div>
   </div>
+  <div class="card">
+    <h3>导入其他 rail.db</h3>
+    <div class="row">
+      <div style="flex:2"><label for="i-db-file">SQLite 数据库文件</label><input type="file" id="i-db-file" accept=".db,.sqlite,.sqlite3"></div>
+      <div style="flex:0 0 230px"><label for="i-db-mode">导入模式</label><select id="i-db-mode"><option value="merge">增量合并（保留本地独有数据）</option><option value="replace">完全覆盖业务数据</option></select></div>
+      <div style="flex:0;padding-top:18px"><button type="button" class="btn" id="i-db-go">导入数据库</button></div>
+    </div>
+    <div class="hint">两种模式都会保留本地换乘组、站对、设置和人工地理/设施覆盖。完全覆盖只替换车站、大屏、时刻表、余票、票价和原始留档，并在导入前自动备份；冲突数据以导入库为准。</div>
+    <div class="msg" id="i-db-msg"></div>
+  </div>
 </section>
 
 <!-- ============ 浏览 ============ -->
@@ -1577,29 +1631,43 @@ function lineBadge(arg){
   return `<span class="rline ${cls}" title="${esc(tip)}">${esc(txt)}</span>`;
 }
 const yuan=v=>String(Math.round(v*10)/10);
-function avail(v){return v!=null&&v!==''&&v!=='无'&&v!=='--'&&v!=='0'&&v!=='*';}
+function avail(v){const t=String(v??'').trim();return t==='有'||(/^\d+$/.test(t)&&+t>0);}
+const SEAT_STATUS_ALIASES={
+  rw:['rw','ydw'],ydw:['rw','ydw'],yw:['yw','edw'],edw:['yw','edw'],
+  dwo:['srrb','dwo','fwo'],fwo:['srrb','fwo'],srrb:['srrb','dwo','fwo']
+};
+function currentStatusLevel(){return ['loose','standard','strict'].includes($('s-status-level')?.value)?$('s-status-level').value:'standard';}
+function seatStatus(l,seat,level=currentStatusLevel()){
+  if(l?.service_check==='not_running')return {status:'unknown',inferred:false,raw:null};
+  const keys=SEAT_STATUS_ALIASES[seat]||PRICE_SEAT_ALIASES[seat]||[seat];
+  const provided=l?.seat_statuses||{};
+  for(const k of keys){if(provided[k]&&['available','waitlist','not_waitlist','unknown'].includes(provided[k].status))return provided[k];}
+  const seats=l?.seats||{};
+  const values=keys.filter(k=>k in seats).map(k=>seats[k]);
+  const texts=values.filter(v=>v!=null&&String(v).trim()!=='').map(v=>[v,String(v).trim()]);
+  const raw=texts.length?texts[0][0]:null;
+  for(const [value,text] of texts){if(text==='有'||(/^\d+$/.test(text)&&+text>0))return {status:'available',inferred:false,raw:value};}
+  for(const [value,text] of texts){if(/不可候补|无法候补|停售/.test(text))return {status:'not_waitlist',inferred:false,raw:value};}
+  for(const [value,text] of texts){if(text.includes('候补'))return {status:'waitlist',inferred:false,raw:value};}
+  if(!values.length||level==='strict')return {status:'unknown',inferred:false,raw};
+  const can=String(l?.can_web_buy||'').toUpperCase();
+  if(can==='N'||can==='IS_TIME_NOT_BUY')return {status:'not_waitlist',inferred:false,raw};
+  const noTicket=values.some(v=>['无','0'].includes(String(v).trim()));
+  if(level==='loose'&&noTicket&&can==='Y')return {status:'waitlist',inferred:true,raw};
+  return {status:'unknown',inferred:false,raw};
+}
 
 // 统计车次价格与最便宜席位余票状态：最便宜席位无票时保持原最低价并标记为可候补，不顺延跳价至更贵席位
 function legPriceInfo(l){
   const p=(l&&Array.isArray(l.prices))?l.prices.filter(x=>x&&x.price!=null&&Number.isFinite(+x.price)&&+x.price>0):[];
   if(!p.length)return null;
   const minPrice=Math.min(...p.map(x=>+x.price));
-  const hasSeats=!!(l.seats&&Object.keys(l.seats).length);
-  const seatState=x=>{
-    if(!hasSeats||!x.seat_type)return 'unknown';
-    const keys=PRICE_SEAT_ALIASES[x.seat_type]||[x.seat_type];
-    const hasKey=keys.some(k=>k in l.seats);
-    if(!hasKey)return 'unknown';
-    if(keys.some(k=>avail(l.seats[k])))return 'avail';
-    if(keys.some(k=>l.seats[k]==='无'||l.seats[k]==='0'))return 'waitlist';
-    return 'soldout';
-  };
-  const states=p.map(x=>({item:x,st:seatState(x)}));
+  const states=p.map(x=>({item:x,st:seatStatus(l,x.seat_type).status}));
   const cheapest=states.filter(s=>+s.item.price===minPrice);
-  const cheapestAvail=cheapest.some(s=>s.st==='avail'||s.st==='unknown');
+  const cheapestAvail=cheapest.some(s=>s.st==='available'||s.st==='unknown');
   const cheapestWaitlist=!cheapestAvail&&cheapest.some(s=>s.st==='waitlist');
-  const anyAvail=states.some(s=>s.st==='avail'||s.st==='unknown');
-  const availItems=states.filter(s=>s.st==='avail');
+  const anyAvail=states.some(s=>s.st==='available'||s.st==='unknown');
+  const availItems=states.filter(s=>s.st==='available');
   const availMin=availItems.length?Math.min(...availItems.map(s=>+s.item.price)):null;
   return {minPrice,cheapestAvail,cheapestWaitlist,anyAvail,availMin};
 }
@@ -1763,10 +1831,10 @@ function setTrainCodeMode(mode){
   if($('tab-display').classList.contains('active'))renderDisplaySettings();
 }
 
-function pickSeatFromCol(seats,col){
-  if(!seats)return null;
-  const availKey=col.seatKeys.find(k=>k in seats&&avail(seats[k]));
-  if(availKey)return {key:availKey,val:seats[availKey]};
+function pickSeatFromCol(l,col){
+  const seats=l?.seats||{};
+  const availKey=col.seatKeys.find(k=>k in seats&&seatStatus(l,k).status==='available');
+  if(availKey)return {key:availKey,val:seatStatus(l,availKey).raw};
   const anyKey=col.seatKeys.find(k=>k in seats&&seats[k]!==''&&seats[k]!=null&&seats[k]!=='--');
   if(anyKey)return {key:anyKey,val:seats[anyKey]};
   return null;
@@ -1791,16 +1859,22 @@ function pickPriceFromCol(l,col,preferKey){
 }
 
 function seatGridCellHtml(l,col,rowKey,showP){
-  const s=pickSeatFromCol(l.seats,col);
+  const s=pickSeatFromCol(l,col);
   const pr=pickPriceFromCol(l,col,s?s.key:null);
   let topHtml='<span class="rs-dash">--</span>';
   if(s){
-    const v=String(s.val);
-    if(v==='有')topHtml='<span class="rs-ok">有</span>';
-    else if(v==='无'||v==='0')topHtml=(l.can_web_buy==='N')?'<span class="rs-none">无</span>':'<span class="rs-wait">候补</span>';
-    else if(v==='--'||v==='*')topHtml=`<span class="rs-dash">${esc(v)}</span>`;
-    else if(/^\d+$/.test(v))topHtml=`<span class="rs-num${+v<=5?' low':''}">${esc(v)}</span>`;
-    else topHtml=`<span class="rs-num">${esc(v)}</span>`;
+    const v=String(s.val),st=seatStatus(l,s.key);
+    if(st.status==='available'){
+      topHtml=v==='有'?'<span class="rs-ok">有</span>':`<span class="rs-num${+v<=5?' low':''}">${esc(v)}</span>`;
+    }else if(st.status==='waitlist'){
+      topHtml=`<span class="rs-wait" title="${st.inferred?'按宽松规则推测':'接口显式状态'}">${esc(v.includes('候补')?v:'候补')}${st.inferred?'*':''}</span>`;
+    }else if(st.status==='not_waitlist'){
+      topHtml=`<span class="rs-none">${esc(v==='无'||v==='0'?'无':'不可候补')}</span>`;
+    }else if(v==='--'||v==='*'){
+      topHtml=`<span class="rs-dash">${esc(v)}</span>`;
+    }else{
+      topHtml=`<span class="rs-num">${esc(v)}</span>`;
+    }
   }
   let botHtml='';
   if(showP&&pr){
@@ -1854,14 +1928,16 @@ function seatDetailEntries(l){
     const lookupKeys=PRICE_SEAT_ALIASES[k]||[k];
     const matchSeatKey=lookupKeys.find(sk=>sk in seats);
     const rawSeat=matchSeatKey?seats[matchSeatKey]:undefined;
+    const st=seatStatus(l,k);
     let availTxt='未查余票',availCls='none',isAvail=false;
-    if(rawSeat!==undefined&&rawSeat!==''){
-      if(rawSeat==='有'){availTxt='有票';availCls='ok';isAvail=true;}
-      else if(avail(rawSeat)){availTxt=`余 ${rawSeat} 张`;availCls='num';isAvail=true;}
-      else if(rawSeat==='无'||rawSeat==='0'){
-        availTxt=(l.can_web_buy==='N')?'停售':'无票(可候补)';
-        availCls=(l.can_web_buy==='N')?'none':'wait';
-      }else{availTxt=String(rawSeat);availCls='none';}
+    if(st.status==='available'){
+      availTxt=String(st.raw).trim()==='有'?'有票':`余 ${st.raw} 张`;availCls=String(st.raw).trim()==='有'?'ok':'num';isAvail=true;
+    }else if(st.status==='waitlist'){
+      availTxt=st.inferred?'可候补(推测)':(String(st.raw??'').includes('候补')?String(st.raw):'可候补');availCls='wait';
+    }else if(st.status==='not_waitlist'){
+      availTxt=String(st.raw??'').includes('停售')?'停售':'不可候补';availCls='none';
+    }else if(rawSeat!==undefined&&rawSeat!==''){
+      availTxt=String(rawSeat);
     }
     const pr=priceMap.get(k);
     const est=estMap[k];
@@ -1912,7 +1988,7 @@ function priceDrawerHtml(l,opts={}){
   if(l.can_web_buy==='N'){
     stBadges.push(`<span class="kflag gone">当前不可网上购票</span>`);
   }
-  const singleBtn=opts.queryOnClick?`<button type="button" class="mini orange" onclick="${opts.queryOnClick}">实时刷新此段</button>`:'';
+  const singleBtn=opts.queryOnClick?`<button type="button" class="mini orange" onclick="${opts.queryOnClick}">刷新${queryModeLabel()}</button>`:'';
   const cards=entries.length
     ?`<div class="pd-grid">${entries.map(e=>`<div class="pd-item${e.isAvail?' avail':''}">
         <div class="pd-name"><span>${esc(e.name)}</span><span class="pd-avail ${e.availCls}">${esc(e.availTxt)}</span></div>
@@ -1998,6 +2074,7 @@ const SEARCH_SIDE_IDS={
   to:{mode:'s-to-mode',main:'s-to',inputs:'s-to-inputs',strWrap:'s-t-str-wrap',str:'s-t-str',chipsBox:'s-to-chips-box',chips:'s-to-chips',mix:'s-to-mix',clr:'s-to-clr',preview:'s-to-preview'},
   screen:{mode:'sc-mode',main:'sc-main',inputs:'sc-inputs',strWrap:'sc-str-wrap',str:'sc-str',chipsBox:'sc-chips-box',chips:'sc-chips',mix:'sc-mix',clr:'sc-clr',preview:'sc-preview'},
   crawl:{mode:'cs-mode',main:'cs-main',inputs:'cs-inputs',strWrap:'cs-str-wrap',str:'cs-str',chipsBox:'cs-chips-box',chips:'cs-chips',mix:'cs-mix',clr:'cs-clr',preview:'cs-preview'},
+  xcross:{mode:'s-xcross-mode',main:'s-xcross',inputs:'s-xcross-inputs',strWrap:'s-x-str-wrap',str:'s-x-str',chipsBox:'s-xcross-chips-box',chips:'s-xcross-chips',mix:'s-xcross-mix',clr:'s-xcross-clr',preview:'s-xcross-preview'},
 };
 const MODE_META={
   single:{ph:'站名或电报码，如：建阳',hint:'① 仅该站：严格按站名/电报码单站匹配，绝不换站或拆逗号'},
@@ -2011,6 +2088,7 @@ const odState={
   to:{mode:'name',chips:[],expanded:false,pvSeq:0,pvTimer:null,pickSeq:0},
   screen:{mode:'name',chips:[],expanded:false,pvSeq:0,pvTimer:null,pickSeq:0},
   crawl:{mode:'all',chips:[],expanded:false,pvSeq:0,pvTimer:null,pickSeq:0},
+  xcross:{mode:'mixed',chips:[],expanded:false,pvSeq:0,pvTimer:null,pickSeq:0},
 };
 
 function getSideMode(side){return $(SEARCH_SIDE_IDS[side].mode).value;}
@@ -2032,12 +2110,19 @@ function getSideQuery(side){
   }
   return compField(ids.main,ids.str,m);
 }
+function customCrossStationPayload(){
+  const mode=getSideMode('xcross');
+  return {
+    query:getSideQuery('xcross'),mode,
+    stations:mode==='mixed'?odState.xcross.chips.map(c=>c.telecode).filter(Boolean):[]
+  };
+}
 
 function renderMixedChips(side){
   const ids=SEARCH_SIDE_IDS[side],st=odState[side];
   $(ids.chips).innerHTML=st.chips.map((c,i)=>`<span class="od-chip" title="${esc(c.telecode||'')}${c.city?' · '+esc(c.city):''}">${esc(c.name)}<small style="opacity:.7">${c.telecode?' '+esc(c.telecode):''}</small><button type="button" data-idx="${i}" title="移除">×</button></span>`).join('');
   $(ids.chips).querySelectorAll('button[data-idx]').forEach(btn=>{
-    btn.onclick=e=>{e.stopPropagation();st.pickSeq=(st.pickSeq||0)+1;st.chips.splice(+btn.dataset.idx,1);renderMixedChips(side);schedulePreview(side,true);$(ids.mix).focus();};
+    btn.onclick=e=>{e.stopPropagation();st.pickSeq=(st.pickSeq||0)+1;st.chips.splice(+btn.dataset.idx,1);renderMixedChips(side);schedulePreview(side,true);if(side==='xcross'){saveSearchPrefs();syncSearchDrawerUI();}$(ids.mix).focus();};
   });
   $(ids.clr).style.display=st.chips.length>=1?'':'none';
   $(ids.mix).placeholder=st.chips.length?'继续输入站名/城市添加…':MODE_META.mixed.ph;
@@ -2052,6 +2137,7 @@ function addMixedStations(side,list){
     st.chips.push({name:s.name,telecode:s.telecode||'',city:s.city||''});
   }
   renderMixedChips(side);
+  if(side==='xcross'){saveSearchPrefs();syncSearchDrawerUI();}
 }
 
 function renderSideUI(side){
@@ -2255,7 +2341,7 @@ function initSidePicker(side){
   const hideMix=()=>{mixBox.style.display='none';xSel=-1;};
   acHideHooks.push(hideMix);
   $(ids.chipsBox).addEventListener('click',()=>mixInp.focus());
-  $(ids.clr).onclick=e=>{e.stopPropagation();st.pickSeq=(st.pickSeq||0)+1;st.chips=[];mixInp.value='';renderMixedChips(side);schedulePreview(side,true);mixInp.focus();};
+  $(ids.clr).onclick=e=>{e.stopPropagation();st.pickSeq=(st.pickSeq||0)+1;st.chips=[];mixInp.value='';renderMixedChips(side);schedulePreview(side,true);if(side==='xcross'){saveSearchPrefs();syncSearchDrawerUI();}mixInp.focus();};
   const pickMix=async(it)=>{
     hideMix();mixInp.value='';
     const mySeq=++st.pickSeq;
@@ -2308,7 +2394,7 @@ function initSidePicker(side){
   });
   mixInp.addEventListener('keydown',e=>{
     if(e.key==='Backspace'&&!mixInp.value&&st.chips.length){
-      st.chips.pop();renderMixedChips(side);schedulePreview(side,true);return;
+      st.chips.pop();renderMixedChips(side);schedulePreview(side,true);if(side==='xcross'){saveSearchPrefs();syncSearchDrawerUI();}return;
     }
     if(mixBox.style.display==='block'&&xItems.length){
       if(e.key==='ArrowDown'){xSel=Math.min(xSel+1,xItems.length-1);showMix();e.preventDefault();}
@@ -2373,6 +2459,7 @@ function initSidePicker(side){
     }
     renderSideUI(side);
     schedulePreview(side,true);
+    if(side==='xcross'){saveSearchPrefs();syncSearchDrawerUI();}
   });
 
   renderSideUI(side);
@@ -2383,6 +2470,7 @@ initSidePicker('from');
 initSidePicker('to');
 initSidePicker('screen');
 initSidePicker('crawl');
+initSidePicker('xcross');
 
 $('s-swap').addEventListener('click',()=>{
   acHideHooks.forEach(fn=>fn());
@@ -2875,7 +2963,9 @@ const SEARCH_DEFAULTS={
   transferScope:'all',radiusKm:20,crossTimeMode:'smart',fixedExtra:60,
   transitDiscountOn:true,transitDiscountMin:15,transitProximityM:1500,
   fallbackUngeocoded:false,pruneLevel:'balanced',fk:8,maxh:48,detour:0,dom:false,
-  hubOnly:false,hubStations:'',provinceMode:'off',selectedProvinces:[],provWiden:'standard',blockUnknownProv:false,migratedFixedNotice:false
+  hubOnly:false,hubStations:'',provinceMode:'off',selectedProvinces:[],provWiden:'standard',blockUnknownProv:false,migratedFixedNotice:false,
+  queryMode:'both',seatTypes:[],statuses:[],statusLevel:'standard',
+  crossStationMode:'radius',xcrossMode:'mixed',xcrossChips:[],xcrossMain:'',xcrossStr:'',xcrossMix:''
 };
 
 let transferScope='all',hideFallbackPlans=false,hideSuspectPlans=false,groupsLoaded=false,cachedGroups=[];
@@ -2883,35 +2973,49 @@ let provinceMode='off',selectedProvinces=[];
 // 实验性地理总开关（以服务端 /api/config 为准）：关闭时前端同步禁用异站选项并强制同站换乘
 let geoExperimental=false,_preGeoScope=null;
 
+function customCrossModeActive(){
+  const el=$('s-cross-station-mode');
+  const mode=el?el.value:(searchPrefs&&searchPrefs.crossStationMode);
+  return mode==='custom';
+}
 function applyGeoGate(){
   const off=!geoExperimental;
-  if(off&&transferScope!=='only_same'){
+  // WHY: 闸门管的是依赖坐标的半径/换乘组/同城回退；自定义异站站集由用户显式勾选、不读坐标，
+  // 所以不能一起禁用“同站+异站”，否则这个功能在默认配置下连入口都没有（与后端同一口径）。
+  const gateLock=off&&!customCrossModeActive();
+  if(gateLock&&transferScope!=='only_same'){
     if(_preGeoScope===null)_preGeoScope=transferScope;
     transferScope='only_same';
     if(typeof syncSearchDrawerUI==='function'){try{syncSearchDrawerUI();}catch(_e){}}
-  }else if(!off&&_preGeoScope&&_preGeoScope!=='only_same'){
+  }else if(!gateLock&&_preGeoScope&&_preGeoScope!=='only_same'){
     transferScope=_preGeoScope;_preGeoScope=null;
     if(typeof syncSearchDrawerUI==='function'){try{syncSearchDrawerUI();}catch(_e){}}
   }
   const note=$('s-geo-gate-note');
   if(note)note.style.display=off?'block':'none';
+  const noteText=$('s-geo-gate-text');
+  if(noteText)noteText.textContent=gateLock
+    ?'异站换乘（地理判定）当前已关闭：服务端只搜同站换乘。开启后才会按物理半径/换乘组生成跨站方案。'
+    :'实验性地理已关闭：物理半径、换乘组与同城回退不参与搜索；自定义异站选站不依赖坐标，仍然生效。';
   const seg=$('s-scope-seg');
   if(seg)seg.querySelectorAll('button[data-scope]').forEach(b=>{
-    const block=off&&b.dataset.scope!=='only_same';
+    const block=gateLock&&b.dataset.scope!=='only_same';
     b.disabled=block;
     b.title=block?'实验性地理已关闭：请到「异站与地理」标签页开启':'';
     b.classList.toggle('active',b.dataset.scope===transferScope);
   });
   const sheet=$('scope-sheet');
   if(sheet)sheet.querySelectorAll('[data-scope-opt]').forEach(o=>{
-    const block=off&&o.dataset.scopeOpt!=='only_same';
+    const block=gateLock&&o.dataset.scopeOpt!=='only_same';
     o.disabled=block;
     o.style.opacity=block?'0.5':'';
   });
   const cb=$('g-experimental');
   if(cb)cb.checked=!off;
   const st=$('g-experimental-state');
-  if(st)st.textContent=off?'当前：关闭（仅同站换乘）':'当前：开启（异站换乘参与搜索）';
+  if(st)st.textContent=off
+    ?(customCrossModeActive()?'当前：关闭（仅自定义站集参与异站换乘）':'当前：关闭（仅同站换乘）')
+    :'当前：开启（异站换乘参与搜索）';
 }
 
 async function setGeoExperimental(on){
@@ -2995,6 +3099,7 @@ function loadAndMigrateSearchPrefs(){
     try{
       const p=JSON.parse(rawV2);
       if(p&&typeof p==='object'){
+        if(!Array.isArray(p.seatTypes)&&p.seat)p.seatTypes=[p.seat];
         if(p.waitDefaultsRev!==2){
           if(p.minWait===30&&p.maxWait===360){p.minWait=5;p.maxWait=600;}
           p.waitDefaultsRev=2;
@@ -3032,6 +3137,10 @@ function loadAndMigrateSearchPrefs(){
         if(obj.sort)migrated.sort=obj.sort;
         if(obj.maxLegs)migrated.maxLegs=+obj.maxLegs;
         if(obj.pageSize)migrated.pageSize=+obj.pageSize;
+        if(obj.seat)migrated.seatTypes=[obj.seat];
+        if(obj.queryMode)migrated.queryMode=obj.queryMode;
+        if(Array.isArray(obj.statuses))migrated.statuses=obj.statuses;
+        if(obj.statusLevel)migrated.statusLevel=obj.statusLevel;
         break;
       }
     }catch(_e){}
@@ -3045,6 +3154,28 @@ function loadAndMigrateSearchPrefs(){
 }
 const PRUNE_LEVELS=['unbounded','relaxed','balanced','strict','custom'];
 const SORT_MODES=['duration','depart','price'];
+function renderSeatOptions(){
+  const box=$('s-seat-options');if(!box)return;
+  box.innerHTML=ATOMIC_SEATS.filter(s=>s.id!=='qt').map(s=>`<label class="chk-inline"><input type="checkbox" data-seat-type="${s.id}" value="${s.id}"> ${esc(s.name)}</label>`).join('');
+}
+function selectedSeatTypes(){
+  return [...document.querySelectorAll('#s-seat-options input[data-seat-type]:checked')].map(el=>el.value);
+}
+function setSelectedSeatTypes(list){
+  const wanted=new Set((Array.isArray(list)?list:[]).map(String));
+  document.querySelectorAll('#s-seat-options input[data-seat-type]').forEach(el=>{el.checked=wanted.has(el.value);});
+  if($('s-seat'))$('s-seat').value=selectedSeatTypes()[0]||'';
+}
+function selectedStatuses(){
+  return [...document.querySelectorAll('#s-filter-drawer input[id^="s-status-"]:checked')]
+    .map(el=>el.value).filter(v=>['available','waitlist','not_waitlist','unknown'].includes(v));
+}
+function setSelectedStatuses(list){
+  const wanted=new Set(Array.isArray(list)?list:[]);
+  document.querySelectorAll('#s-filter-drawer input[id^="s-status-"]').forEach(el=>{el.checked=wanted.has(el.value);});
+}
+function selectedQueryMode(){return ['both','tickets','prices'].includes($('s-query-mode')?.value)?$('s-query-mode').value:'both';}
+function queryModeLabel(mode=selectedQueryMode()){return mode==='tickets'?'余票':(mode==='prices'?'价格':'余票+价格');}
 function applyPrefsToDOM(){
   if($('s-sort')){const sv=searchPrefs.sort;$('s-sort').value=SORT_MODES.includes(sv)?sv:'duration';}
   if($('s-type'))$('s-type').value=searchPrefs.schemeType||'';
@@ -3076,6 +3207,20 @@ function applyPrefsToDOM(){
   if($('s-prov-widen'))$('s-prov-widen').value=['tight','standard','wide'].includes(searchPrefs.provWiden)?searchPrefs.provWiden:'standard';
   if($('s-prov-block-unknown'))$('s-prov-block-unknown').checked=!!searchPrefs.blockUnknownProv;
   if($('s-auto-style'))$('s-auto-style').checked=searchPrefs.autoStyle!==false;
+  if($('s-query-mode'))$('s-query-mode').value=['both','tickets','prices'].includes(searchPrefs.queryMode)?searchPrefs.queryMode:'both';
+  setSelectedSeatTypes(Array.isArray(searchPrefs.seatTypes)?searchPrefs.seatTypes:[]);
+  setSelectedStatuses(Array.isArray(searchPrefs.statuses)?searchPrefs.statuses:[]);
+  if($('s-status-level'))$('s-status-level').value=['loose','standard','strict'].includes(searchPrefs.statusLevel)?searchPrefs.statusLevel:'standard';
+  if($('s-cross-station-mode'))$('s-cross-station-mode').value=searchPrefs.crossStationMode==='custom'?'custom':'radius';
+  const xm=['single','name','string','mixed','all'].includes(searchPrefs.xcrossMode)?searchPrefs.xcrossMode:'mixed';
+  if($('s-xcross-mode'))$('s-xcross-mode').value=xm;
+  odState.xcross.mode=xm;
+  odState.xcross.chips=Array.isArray(searchPrefs.xcrossChips)?searchPrefs.xcrossChips.filter(c=>c&&c.name).map(c=>({name:String(c.name),telecode:String(c.telecode||''),city:String(c.city||'')})):[];
+  if($('s-xcross'))$('s-xcross').value=searchPrefs.xcrossMain||'';
+  if($('s-x-str'))$('s-x-str').value=searchPrefs.xcrossStr||'';
+  if($('s-xcross-mix'))$('s-xcross-mix').value=searchPrefs.xcrossMix||'';
+  renderSideUI('xcross');
+  schedulePreview('xcross',true);
   if($('s-migrated-notice'))$('s-migrated-notice').classList.toggle('show',!!searchPrefs.migratedFixedNotice);
 }
 function saveSearchPrefs(){
@@ -3101,7 +3246,10 @@ function saveSearchPrefs(){
     hubOnly:raw.hubOnly,hubStations:raw.hubStations,
     provinceMode:raw.provinceMode,selectedProvinces:[...raw.selectedProvinces],
     provWiden:raw.provWiden,blockUnknownProv:raw.blockUnknownProv,
-    autoStyle:$('s-auto-style')?$('s-auto-style').checked:true
+    autoStyle:$('s-auto-style')?$('s-auto-style').checked:true,
+    queryMode:raw.queryMode,seatTypes:[...raw.seatTypes],statuses:[...raw.statuses],statusLevel:raw.statusLevel,
+    crossStationMode:raw.crossStationMode,xcrossMode:raw.xcrossMode,xcrossChips:raw.xcrossChips.map(c=>({...c})),
+    xcrossMain:raw.xcrossMain,xcrossStr:raw.xcrossStr,xcrossMix:raw.xcrossMix
   };
   try{localStorage.setItem(SEARCH_PREFS_KEY,JSON.stringify(searchPrefs));}catch(_e){}
 }
@@ -3131,6 +3279,12 @@ function readRawSearchState(){
     minWaitRaw:rawNumOrNull('s-min'),
     maxWaitRaw:rawNumOrNull('s-max'),
     transferScope:transferScope,
+    crossStationMode:$('s-cross-station-mode')?.value==='custom'?'custom':'radius',
+    xcrossMode:getSideMode('xcross'),
+    xcrossChips:odState.xcross.chips.map(c=>({...c})),
+    xcrossMain:$('s-xcross')?.value||'',
+    xcrossStr:$('s-x-str')?.value||'',
+    xcrossMix:$('s-xcross-mix')?.value||'',
     radiusRaw:rawNumOrNull('s-radius'),
     crossTimeMode:$('s-cross-mode')?$('s-cross-mode').value:'smart',
     fixedExtraRaw:rawNumOrNull('s-cross'),
@@ -3156,7 +3310,11 @@ function readRawSearchState(){
     incMode:($('s-inc-mode')&&$('s-inc-mode').value==='and')?'and':'or',
     excTst:$('s-exc-tst')?$('s-exc-tst').value.trim():'',
     filter:$('s-filter')?$('s-filter').value.trim():'',
-    seat:$('s-seat')?$('s-seat').value:'',
+    seatTypes:selectedSeatTypes(),
+    seat:selectedSeatTypes()[0]||'',
+    statuses:selectedStatuses(),
+    statusLevel:currentStatusLevel(),
+    queryMode:selectedQueryMode(),
     dep1:$('s-dep1')?$('s-dep1').value:'',
     dep2:$('s-dep2')?$('s-dep2').value:'',
     arr1:$('s-arr1')?$('s-arr1').value:'',
@@ -3170,18 +3328,36 @@ function readRawSearchState(){
 function deriveSearchConfig(raw){
   const isDirect=raw.schemeType==='direct';
   const effScope=isDirect?'frozen':raw.transferScope;
-  // WHY: 异站换乘完全由外部坐标/路网推断决定，一个错坐标就能造出“坐 40 分钟公交去另一个站”的
-  // 方案。服务端默认关闭（db.geo_experimental），前端也必须同口径，否则界面上选了“同站+异站”
-  // 却始终只出同站结果，用户会以为是搜索坏了。
+  // WHY: 物理半径/换乘组/同城回退完全由外部坐标与路网推断决定，一个错坐标就能造出“坐 40 分钟
+  // 公交去另一个站”的方案，服务端默认关闭（db.geo_experimental），前端也必须同口径，否则界面上
+  // 选了“同站+异站”却始终只出同站结果，用户会以为是搜索坏了。
+  // 但自定义异站站集是用户显式勾选的封闭集合，不读坐标也不做半径扩张，不受该闸门约束。
+  const customCrossActive=!isDirect&&raw.crossStationMode==='custom';
   const geoOff=!geoExperimental;
-  const allowCross=!isDirect&&!geoOff&&raw.transferScope!=='only_same';
+  const allowCross=!isDirect&&(!geoOff||customCrossActive)&&raw.transferScope!=='only_same';
   const sameFlag=isDirect?'':(raw.transferScope==='only_same'?'1':(raw.transferScope==='only_cross'?'0':''));
   const crossActive=allowCross;
+  const xcrossMode=['single','name','string','mixed','all'].includes(raw.xcrossMode)?raw.xcrossMode:'mixed';
+  const xcrossChips=Array.isArray(raw.xcrossChips)?raw.xcrossChips:[];
+  const xcrossTail=String(raw.xcrossMix||'').trim();
+  const xcrossTokens=xcrossChips.map(c=>c.name).filter(Boolean);
+  if(xcrossMode==='mixed'&&xcrossTail)xcrossTail.split(/[,，、；;]/).map(x=>x.trim()).filter(Boolean).forEach(t=>{if(!xcrossTokens.includes(t))xcrossTokens.push(t);});
+  const xcrossMain=String(raw.xcrossMain||'').trim(),xcrossStr=String(raw.xcrossStr||'').trim();
+  let xcrossQuery=xcrossMain;
+  if(xcrossMode==='mixed')xcrossQuery=xcrossTokens.join('，');
+  else if(xcrossMode==='string'&&xcrossStr){
+    if(!xcrossMain)xcrossQuery=':'+xcrossStr;
+    else if(!/[:：]/.test(xcrossMain)){
+      const parts=xcrossStr.split(/[,，、；;]/).map(x=>x.trim()).filter(Boolean);
+      xcrossQuery=parts.length>1?parts.map(p=>xcrossMain+':'+p).join(','):xcrossMain+':'+xcrossStr;
+    }
+  }
+  const xcrossStations=xcrossMode==='mixed'?xcrossChips.map(c=>c.telecode).filter(Boolean):[];
   const isFixed=crossActive&&raw.crossTimeMode==='fixed';
   const isSmart=crossActive&&!isFixed;
   const transitSubActive=isSmart&&!!raw.transitDiscountOn;
   const effRad=(crossActive&&raw.radiusRaw!=null&&Number.isFinite(raw.radiusRaw))?raw.radiusRaw:20;
-  const fallbackAllowed=crossActive&&Number.isFinite(effRad)&&effRad>0;
+  const fallbackAllowed=!customCrossActive&&crossActive&&Number.isFinite(effRad)&&effRad>0;
   const effFallback=fallbackAllowed&&!!raw.fallbackUngeocoded;
   const isCustomPrune=!isDirect&&raw.pruneLevel==='custom';
   const effProvMode=(!isDirect&&['allow','exclude'].includes(raw.provinceMode))?raw.provinceMode:'off';
@@ -3194,6 +3370,7 @@ function deriveSearchConfig(raw){
       if(isFixed)validationFields.push('cross_extra');
       else if(transitSubActive)validationFields.push('transit_discount_min','transit_proximity_m');
     }
+    if(customCrossActive)validationFields.push('custom_cross_stations');
     if(isCustomPrune)validationFields.push('frontier_k','max_total_hours','detour_ratio');
     if(effProvMode==='allow')validationFields.push('prov_allow');
   }
@@ -3220,6 +3397,10 @@ function deriveSearchConfig(raw){
     from_city_mode:fcm,to_city_mode:tcm,...(cm?{city_mode:cm}:{}),
     cross_extra:isFixed?fixedEx:60,
     cross_radius_km:crossActive?effRad:20,
+    cross_mode:customCrossActive?'custom':'radius',
+    cross_stations:customCrossActive?xcrossStations:[],
+    cross_station_query:customCrossActive?xcrossQuery:'',
+    cross_station_mode:customCrossActive?xcrossMode:null,
     cross_time_mode:isFixed?'fixed':'smart',
     transit_discount_on:isFixed?false:(isSmart?!!raw.transitDiscountOn:true),
     transit_discount_min:discMin,
@@ -3257,7 +3438,8 @@ function deriveSearchConfig(raw){
   const modeSegments=[{text:schemeTxt,action:'focusType'}];
   if(!isDirect){
     modeSegments.push({text:scopeTxt,drawer:'cross'});
-    if(crossActive){
+    if(customCrossActive)modeSegments.push({text:`自定义换乘站:${xcrossStations.length||xcrossQuery||'未选'}`,drawer:'cross'});
+    if(crossActive&&!customCrossActive){
       modeSegments.push({text:isFixed?'固定加时':(transitSubActive?'智能计价+城轨估算':'智能计价(无减时)'),drawer:'cross'});
     }
     if(effProvMode==='allow'){
@@ -3276,7 +3458,11 @@ function deriveSearchConfig(raw){
     if(minW!==30){chips.push({key:'minWait',label:`最短等 ${minW}m`,kind:'server'});crossBadge++;}
     if(maxW!==360){chips.push({key:'maxWait',label:`最长等 ${maxW}m`,kind:'server'});crossBadge++;}
     if(raw.transferScope!=='all')crossBadge++;
-    if(crossActive){
+    if(customCrossActive){
+      const label=xcrossStations.length?`${xcrossStations.length}站`:(xcrossQuery||'未选');
+      chips.push({key:'customCross',label:`自定义换乘站:${label}`,kind:'server'});crossBadge++;
+    }
+    if(crossActive&&!customCrossActive){
       if(Math.abs(effRad-20)>1e-6){chips.push({key:'radius',label:effRad===0?'R=0(关半径)':`R=${effRad}km`,kind:'server'});crossBadge++;}
       if(isFixed){
         crossBadge++;
@@ -3313,12 +3499,17 @@ function deriveSearchConfig(raw){
   if(raw.incPfx){chips.push({key:'incPfx',label:`只含:${raw.incPfx}`,kind:'server'});filterBadge++;}
   if(raw.excPfx){chips.push({key:'excPfx',label:`排除:${raw.excPfx}`,kind:'server'});filterBadge++;}
   if(raw.filter){chips.push({key:'filter',label:`车次:${raw.filter}`,kind:'local'});filterBadge++;}
-  if(raw.seat){chips.push({key:'seat',label:`席位:${SEAT[raw.seat]||raw.seat}`,kind:'local'});filterBadge++;}
+  if(raw.seatTypes.length){chips.push({key:'seat',label:`席位:${raw.seatTypes.map(s=>SEAT[s]||s).join('/')}`,kind:'local'});filterBadge++;}
+  if(raw.statuses.length){
+    const names={available:'有票',waitlist:'可候补',not_waitlist:'不可候补',unknown:'未知'};
+    chips.push({key:'statuses',label:`状态:${raw.statuses.map(s=>names[s]||s).join('/')}`,kind:'local'});filterBadge++;
+  }
+  if(raw.statusLevel!=='standard'){chips.push({key:'statusLevel',label:`判定:${{loose:'宽松',standard:'标准',strict:'严格'}[raw.statusLevel]||raw.statusLevel}`,kind:'local'});filterBadge++;}
   if(raw.dep1||raw.dep2){chips.push({key:'dep',label:`出发:${raw.dep1||'00:00'}-${raw.dep2||'23:59'}`,kind:'local'});filterBadge++;}
   if(raw.arr1||raw.arr2){chips.push({key:'arr',label:`到达:${raw.arr1||'00:00'}-${raw.arr2||'23:59'}`,kind:'local'});filterBadge++;}
 
   return {
-    raw,isDirect,effScope,allowCross,sameFlag,crossActive,isFixed,isSmart,transitSubActive,
+    raw,isDirect,effScope,allowCross,sameFlag,crossActive,customCrossActive,isFixed,isSmart,transitSubActive,
     effRad,fallbackAllowed,effFallback,isCustomPrune,treeModeActive,effTreeMode,effProvMode,
     visible:{
       legs:!isDirect,treeMode:treeModeActive,crossDrawerBtn:!isDirect,pruneDrawerBtn:!isDirect,provDrawerBtn:!isDirect,
@@ -3329,7 +3520,8 @@ function deriveSearchConfig(raw){
     clientFilter:{
       type:raw.schemeType,same:sameFlag,incPfx:raw.incPfx,excPfx:raw.excPfx,
       incTst:isDirect?'':raw.incTst,incMode:isDirect?'or':raw.incMode,excTst:isDirect?'':raw.excTst,
-      filter:raw.filter,seat:raw.seat,dep1:raw.dep1,dep2:raw.dep2,arr1:raw.arr1,arr2:raw.arr2,
+      filter:raw.filter,seat:raw.seat,seatTypes:raw.seatTypes,statuses:raw.statuses,statusLevel:raw.statusLevel,
+      dep1:raw.dep1,dep2:raw.dep2,arr1:raw.arr1,arr2:raw.arr2,
       hideFallback:isDirect?false:!!raw.hideFallback,hideSuspect:isDirect?false:!!raw.hideSuspect
     },
     modeSegments,chips,badges:{cross:crossBadge,filter:filterBadge,prune:pruneBadge,prov:provBadge}
@@ -3350,6 +3542,12 @@ function validateSearchConfig(d){
   }
   if(f.has('cross_radius_km')){
     if(r.radiusRaw===null||!Number.isFinite(r.radiusRaw)||r.radiusRaw<0||r.radiusRaw>100)return '物理搜索半径须在 0–100 km 之间';
+  }
+  if(f.has('custom_cross_stations')){
+    const chips=Array.isArray(r.xcrossChips)?r.xcrossChips:[];
+    const tail=String(r.xcrossMix||'').trim();
+    if(!chips.length&&!String(r.xcrossMain||'').trim()&&!String(r.xcrossStr||'').trim()&&!tail)return '自定义异站模式请至少选择 1 个换乘车站';
+    if(chips.length>30)return '自定义异站模式最多选择 30 个车站';
   }
   if(f.has('cross_extra')){
     if(r.fixedExtraRaw===null||!Number.isFinite(r.fixedExtraRaw)||r.fixedExtraRaw<0||r.fixedExtraRaw>360)return '固定加时须在 0–360 分钟之间';
@@ -3440,6 +3638,15 @@ function syncSearchDrawerUI(){
 
   // 异站详细参数：隐藏即清值排除（互为互斥项），R=0 自动禁回退
   if($('s-cross-config-area'))$('s-cross-config-area').style.display=v.crossConfigArea?'block':'none';
+  // 模式选择器常驻（否则切到自定义后无法切回半径），只按需显示站集盒
+  if($('s-cross-custom-box'))$('s-cross-custom-box').style.display=d.customCrossActive?'block':'none';
+  if($('s-radius-box'))$('s-radius-box').style.display=d.customCrossActive?'none':'flex';
+  if($('s-radius'))$('s-radius').disabled=!!d.customCrossActive;
+  if($('s-fallback-wrap'))$('s-fallback-wrap').style.display=d.customCrossActive?'none':'inline-flex';
+  if($('s-groups-row'))$('s-groups-row').style.display=d.customCrossActive?'none':'flex';
+  if($('s-cross-mode-hint'))$('s-cross-mode-hint').textContent=d.customCrossActive
+    ?'封闭站集：只允许所选车站参与换乘，单站选择即仅该站同站换乘。'
+    :'按物理半径搜索附近车站；可叠加启用换乘组与站对规则。';
   if($('s-cross-wrap'))$('s-cross-wrap').style.display=v.fixedExtra?'block':'none';
   if($('s-cross'))$('s-cross').disabled=!v.fixedExtra;
   if($('s-transit-on-wrap'))$('s-transit-on-wrap').style.display=v.transitToggle?'inline-flex':'none';
@@ -3451,7 +3658,8 @@ function syncSearchDrawerUI(){
 
   const fb=$('s-fallback');
   if(fb){
-    if(!d.fallbackAllowed){fb.checked=false;fb.disabled=true;}
+    if(d.customCrossActive){fb.disabled=true;}
+    else if(!d.fallbackAllowed){fb.checked=false;fb.disabled=true;}
     else{fb.disabled=false;}
   }
   document.querySelectorAll('#s-radius-presets button[data-rad]').forEach(btn=>{
@@ -3461,7 +3669,11 @@ function syncSearchDrawerUI(){
   const pv=$('s-cross-preview');
   if(pv){
     if(!d.crossActive){
-      pv.textContent='已设为仅限同站换乘（全部跨站边已禁用）';
+      pv.textContent=d.customCrossActive?'仅限同站换乘，且仅允许所选自定义车站':'已设为仅限同站换乘（全部跨站边已禁用）';
+    }else if(d.customCrossActive){
+      pv.textContent=d.isFixed
+        ?`自定义封闭站集：${d.payload.cross_stations.length||d.payload.cross_station_query||'未选'}，跨站固定加时 ≥ ${d.payload.cross_extra}m`
+        :`自定义封闭站集：${d.payload.cross_stations.length||d.payload.cross_station_query||'未选'}，按实际站间距离连续加时`;
     }else if(d.isFixed){
       pv.textContent=`固定加时模式：半径 ${d.effRad}km，所有跨站换乘一律要求额外 ≥ ${d.payload.cross_extra}m`;
     }else{
@@ -3501,12 +3713,13 @@ function syncSearchDrawerUI(){
 }
 
 function removeParamChip(key){
-  const localKeys=new Set(['filter','seat','dep','arr','hideFallback','hideSuspect']);
+  const localKeys=new Set(['filter','seat','statuses','statusLevel','dep','arr','hideFallback','hideSuspect']);
   const beforeCount=R?filterPlans([...R.direct,...R.transfers]).length:0;
   let label=key;
   if(key==='minWait'){$('s-min').value='5';label='最短等';}
   else if(key==='maxWait'){$('s-max').value='600';label='最长等';}
   else if(key==='radius'){$('s-radius').value='20';label='物理半径';}
+  else if(key==='customCross'){$('s-cross-station-mode').value='radius';label='自定义换乘站';}
   else if(key==='fixedExtra'){$('s-cross').value='60';label='固定加时';}
   else if(key==='transitOff'){$('s-transit-on').checked=true;label='已关城轨减时';}
   else if(key==='transitDisc'){$('s-transit-disc').value='15';label='最高减时';}
@@ -3530,7 +3743,9 @@ function removeParamChip(key){
   else if(key==='incPfx'){$('s-inc-pfx').value='';label='只含车型头';}
   else if(key==='excPfx'){$('s-exc-pfx').value='';label='排除车型头';}
   else if(key==='filter'){$('s-filter').value='';label='车次包含';}
-  else if(key==='seat'){$('s-seat').value='';label='席位';}
+  else if(key==='seat'){setSelectedSeatTypes([]);label='席位';}
+  else if(key==='statuses'){setSelectedStatuses([]);label='余票状态';}
+  else if(key==='statusLevel'){$('s-status-level').value='standard';label='判定等级';}
   else if(key==='dep'){$('s-dep1').value='';$('s-dep2').value='';label='出发时段';}
   else if(key==='arr'){$('s-arr1').value='';$('s-arr2').value='';label='到达时段';}
   else if(key==='hideFallback'){hideFallbackPlans=false;label='过滤回退边';}
@@ -3557,14 +3772,18 @@ function activePostFilterCount(){
   ['s-inc-pfx','s-exc-pfx','s-filter','s-inc-tst','s-exc-tst'].forEach(id=>{
     if($(id)&&String($(id).value||'').trim())n++;
   });
-  if($('s-seat')&&$('s-seat').value)n++;
+  if(selectedSeatTypes().length)n++;
+  if(selectedStatuses().length)n++;
+  if(currentStatusLevel()!=='standard')n++;
   if(($('s-dep1')&&$('s-dep1').value)||($('s-dep2')&&$('s-dep2').value))n++;
   if(($('s-arr1')&&$('s-arr1').value)||($('s-arr2')&&$('s-arr2').value))n++;
   return n;
 }
 function clearPostFilters(){
   ['s-inc-pfx','s-exc-pfx','s-filter','s-inc-tst','s-exc-tst','s-dep1','s-dep2','s-arr1','s-arr2'].forEach(id=>{if($(id))$(id).value='';});
-  if($('s-seat'))$('s-seat').value='';
+  setSelectedSeatTypes([]);
+  setSelectedStatuses([]);
+  if($('s-status-level'))$('s-status-level').value='standard';
   if($('s-inc-mode'))$('s-inc-mode').value='or';
   localFilterDiffNote='';
   saveSearchPrefs();
@@ -3875,7 +4094,7 @@ $('s-go').onclick=async()=>{
   btn.disabled=false;
 };
 
-['s-sort','s-type','s-seat','s-inc-mode'].forEach(id=>$(id).onchange=()=>{
+['s-sort','s-type','s-inc-mode'].forEach(id=>$(id).onchange=()=>{
   if(id==='s-inc-mode')autoLegsForAnd();
   saveSearchPrefs();
   syncSearchDrawerUI();
@@ -3883,6 +4102,14 @@ $('s-go').onclick=async()=>{
 });
 $('s-size').onchange=()=>{saveSearchPrefs();if(R){page=1;render();refreshAutoQuery();}};
 $('s-auto-style').onchange=()=>{saveSearchPrefs();};
+const ticketPrefsChanged=()=>{saveSearchPrefs();syncSearchDrawerUI();if(R){page=1;render();refreshAutoQuery();}};
+['s-query-mode','s-status-level'].forEach(id=>{if($(id))$(id).onchange=ticketPrefsChanged;});
+if($('s-seat-options'))$('s-seat-options').addEventListener('change',ticketPrefsChanged);
+document.querySelectorAll('#s-filter-drawer input[id^="s-status-"]').forEach(el=>el.addEventListener('change',ticketPrefsChanged));
+const crossPrefsChanged=()=>{saveSearchPrefs();syncSearchDrawerUI();};
+// 切换“地理半径 / 自定义选站”会改变实验性闸门的约束范围，必须重算换乘方式按钮的可用性
+if($('s-cross-station-mode'))$('s-cross-station-mode').onchange=()=>{crossPrefsChanged();applyGeoGate();};
+['s-xcross','s-x-str','s-xcross-mix'].forEach(id=>{if($(id))$(id).addEventListener('input',crossPrefsChanged);});
 $('s-live').onchange=()=>{if(!$('s-live').checked){clearTimeout(autoTimer);planGen++;cancelActivePlanJob(true);setProg('s-prog',null);}else if(R){autoQuery();}};
 ['s-inc-pfx','s-exc-pfx','s-filter','s-dep1','s-dep2','s-arr1','s-arr2','s-inc-tst','s-exc-tst'].forEach(id=>{
   $(id).oninput=()=>{
@@ -3902,6 +4129,7 @@ function autoLegsForAnd(){
 }
 
 loadAndMigrateSearchPrefs();
+renderSeatOptions();
 applyPrefsToDOM();
 syncSearchDrawerUI();
 
@@ -4010,7 +4238,9 @@ function filterPlans(list){
   const incSt=parseTokens(cf.incTst);
   const incMode=cf.incMode==='and'?'and':'or';
   const excSt=parseTokens(cf.excTst);
-  const seat=cf.seat,type=cf.type,same=cf.same;
+  const seatTypes=cf.seatTypes||[],statuses=cf.statuses||[],statusLevel=cf.statusLevel||'standard';
+  const activeStatuses=statuses.length?statuses:['available'];
+  const type=cf.type,same=cf.same;
   const d1=cf.dep1,d2=cf.dep2,a1=cf.arr1,a2=cf.arr2;
   const transferOnly=same!==''||incSt.length>0;
   return list.filter(p=>{
@@ -4019,7 +4249,15 @@ function filterPlans(list){
     if(incPfx.length&&!p.legs.every(l=>matchPrefix(l.train,incPfx,l)))return false;
     if(excPfx.length&&!p.legs.every(l=>!matchPrefix(l.train,excPfx,l)))return false;
     if(tokens.length&&!p.legs.some(l=>tokens.some(tok=>matchTrainToken(l.train,tok,l))))return false;
-    if(seat&&!p.legs.every(l=>l.seats&&avail(l.seats[seat])))return false;
+    if(seatTypes.length||statuses.length){
+      const ok=p.legs.every(l=>{
+        const seatKeys=Object.keys(l.seats||{});
+        const candidates=seatTypes.length?seatTypes:(seatKeys.length?seatKeys:Object.keys(l.seat_statuses||{}));
+        if(!candidates.length)return activeStatuses.includes('unknown');
+        return candidates.some(s=>activeStatuses.includes(seatStatus(l,s,statusLevel).status));
+      });
+      if(!ok)return false;
+    }
     const dep=p.legs[0].depart.slice(11,16),arr=p.legs[p.legs.length-1].arrive.slice(11,16);
     if(d1&&dep<d1)return false;
     if(d2&&dep>d2)return false;
@@ -4188,16 +4426,16 @@ function renderMobileLegHtml(l,p,i,effCols,gone){
   // 按生效列顺序筛选本车有数据的席位，对齐网页端合并/折叠规则
   const seatItems=[];
   for(const col of effCols){
-    const s=pickSeatFromCol(l.seats,col);
+    const s=pickSeatFromCol(l,col);
     const pr=pickPriceFromCol(l,col,s?s.key:null);
     if(!s&&!pr)continue;
     const seatName=(s&&(SEAT[s.key]||s.key))||(pr&&pr.seat)||col.short;
     let avTxt='待查',avCls='none';
     if(s){
-      const v=String(s.val);
-      if(v==='有'){avTxt='有票';avCls='ok';}
-      else if(v==='无'||v==='0'){avTxt=(l.can_web_buy==='N')?'停售':'候补';avCls=(l.can_web_buy==='N')?'none':'wait';}
-      else if(/^\d+$/.test(v)){avTxt=`${v}张`;avCls='num';}
+      const v=String(s.val),st=seatStatus(l,s.key);
+      if(st.status==='available'){avTxt=v==='有'?'有票':`${v}张`;avCls=v==='有'?'ok':'num';}
+      else if(st.status==='waitlist'){avTxt=st.inferred?'候补*':'候补';avCls='wait';}
+      else if(st.status==='not_waitlist'){avTxt='不可候补';avCls='none';}
       else avTxt=v;
     }
     let prTxt='--';
@@ -4579,14 +4817,14 @@ async function queryPlan(k){
   if(!legs.length){msg('s-msg','该方案含当日不开行车次，不查询余票和价格',false);return;}
   await submitPlanLegs(legs,`方案 ${p.legs.map(l=>fmtTrain(l.train,l.train_no)).join(' + ')}`);
 }
-async function queryLeg(k,i){
+async function queryLeg(k,i,mode=selectedQueryMode()){
   const p=findPlan(k);if(!p||!p.legs[i])return;
   const l=p.legs[i];
   if(l.service_check==='not_running'){msg('s-msg','该车当日不开行，不查询余票和价格',false);return;}
   if(l.depart<=cnNowStr()){msg('s-msg','该程车次已发车，不再提供实时查询',false);return;}
-  await submitPlanLegs([planLegs(p)[i]],fmtTrain(l.train,l.train_no));
+  await submitPlanLegs([planLegs(p)[i]],fmtTrain(l.train,l.train_no),mode);
 }
-async function submitPlanLegs(legs,label){
+async function submitPlanLegs(legs,label,mode=selectedQueryMode()){
   clearTimeout(autoTimer);
   const myGen=++planGen;
   await cancelActivePlanJob(true);
@@ -4594,13 +4832,14 @@ async function submitPlanLegs(legs,label){
   const ctrl=planCtrl=new AbortController();
   setSoftCancelBtn('s-cancel',()=>{planGen++;setProg('s-prog',null);msg('s-msg','【票价/余票】正在中断任务…',false);});
   setProg('s-prog',0,1);
-  msg('s-msg',`【票价/余票】正在提交查询 ${label}…`);
+  const modeLabel=queryModeLabel(mode);
+  msg('s-msg',`【${modeLabel}】正在提交查询 ${label}…`);
   try{
     const fetchStyles=$('s-auto-style')?$('s-auto-style').checked:true;
-    const r=await post('/api/plan_tickets',{legs,fetch_styles:fetchStyles},{signal:ctrl.signal});
+    const r=await post('/api/plan_tickets',{legs,fetch_styles:fetchStyles,mode,seat_types:selectedSeatTypes(),match_level:currentStatusLevel()},{signal:ctrl.signal});
     planCtrl=null;
     if(myGen!==planGen){post(`/api/jobs/${r.job_id}/cancel`,{}).catch(()=>{});return;}
-    msg('s-msg',`【票价/余票】正在查询 ${label}（${r.legs} 个行程段）…`);
+    msg('s-msg',`【${modeLabel}】正在查询 ${label}（${r.legs} 个行程段）…`);
     pollPlanJob(r.job_id,myGen);
   }catch(e){planCtrl=null;setProg('s-prog',null);setCancelBtn('s-cancel',null);msg('s-msg',e.name==='AbortError'?'【票价/余票】任务已中断':e.message,false);}
 }
@@ -4616,13 +4855,14 @@ async function autoQuery(){
   const ctrl=planCtrl=new AbortController();
   setSoftCancelBtn('s-cancel',()=>{planGen++;setProg('s-prog',null);msg('s-msg','【票价/余票】正在中断任务…',false);});
   setProg('s-prog',0,1);
-  msg('s-msg',`【票价/余票】正在提交第 ${page} 页查询…`);
+  const mode=selectedQueryMode(),modeLabel=queryModeLabel(mode);
+  msg('s-msg',`【${modeLabel}】正在提交第 ${page} 页查询…`);
   try{
     const fetchStyles=$('s-auto-style')?$('s-auto-style').checked:true;
-    const r=await post('/api/plan_tickets',{legs,fetch_styles:fetchStyles},{signal:ctrl.signal});
+    const r=await post('/api/plan_tickets',{legs,fetch_styles:fetchStyles,mode,seat_types:selectedSeatTypes(),match_level:currentStatusLevel()},{signal:ctrl.signal});
     planCtrl=null;
     if(myGen!==planGen){post(`/api/jobs/${r.job_id}/cancel`,{}).catch(()=>{});return;}
-    msg('s-msg',`【票价/余票】正在查询第 ${page} 页（去重后 ${r.legs} 个行程段）…`);
+    msg('s-msg',`【${modeLabel}】正在查询第 ${page} 页（去重后 ${r.legs} 个行程段）…`);
     pollPlanJob(r.job_id,myGen);
   }catch(e){planCtrl=null;setProg('s-prog',null);setCancelBtn('s-cancel',null);msg('s-msg',e.name==='AbortError'?'【票价/余票】任务已中断':e.message,false);}
 }
@@ -4667,6 +4907,7 @@ function applyTickets(result){
       // WHY: 后端可能返回 {}（该车次未取到任何席别）；空对象不能当作“已实测余票”。
       if(r.seats&&Object.keys(r.seats).length){
         l.seats=r.seats;l.can_web_buy=r.can_web_buy;
+        if(r.seat_statuses)l.seat_statuses=r.seat_statuses;
         l.ticket_updated=r.ticket_updated||nowStr;
         delete l.ticket_error;
       }
@@ -5408,6 +5649,19 @@ $('i-go').onclick=async()=>{
     }
     msg('i-msg',`【数据导入】完成：类型 ${r.api_type}，解析 ${r.parsed} 条，入库 ${r.saved} 条（留档 raw_id=${r.raw_id}）`);
   }catch(e){msg('i-msg',e.message,false);}
+  btn.disabled=false;
+};
+$('i-db-go').onclick=async()=>{
+  const btn=$('i-db-go'),file=$('i-db-file').files[0],mode=$('i-db-mode').value;
+  if(!file){msg('i-db-msg','请选择要导入的 rail.db 文件',false);return;}
+  if(mode==='replace'&&!confirm('完全覆盖会替换当前业务数据，但保留本地规则和人工覆盖。导入前会自动备份，是否继续？'))return;
+  btn.disabled=true;
+  try{
+    const fd=new FormData();fd.append('file',file);
+    const r=await api('/api/import/rail_db?mode='+encodeURIComponent(mode),{method:'POST',body:fd});
+    const c=r.counts||{};
+    msg('i-db-msg',`【数据库导入】完成：${r.mode==='replace'?'完全覆盖':'增量合并'} · 车站 ${c.stations||0} · 大屏 ${c.station_trains||0} · 时刻表 ${c.train_stops||0} · 余票 ${c.tickets||0} · 票价 ${c.prices||0} · 留档 ${c.raw_payloads||0}。备份：${r.backup||'无'}`);
+  }catch(e){msg('i-db-msg',e.message,false);}
   btn.disabled=false;
 };
 

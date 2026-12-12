@@ -233,6 +233,16 @@ class TestTransferFixes(TempDBTestCase):
         # TN20 从甲站出发后续到丙站可直达，但 TN10(甲->乙)+TN20(乙->甲->丙) 的换乘经过甲站，必须被折返过滤剔除
         self.assertEqual(len(res["transfers"]), 0)
 
+    def test_seat_status_classifier_is_evidence_first(self):
+        self.assertEqual(transfer.classify_seat_status({"ze": "有"}, "Y", "ze")["status"], "available")
+        self.assertEqual(transfer.classify_seat_status({"ze": "候补"}, "Y", "ze")["status"], "waitlist")
+        self.assertEqual(transfer.classify_seat_status({"ze": "无"}, "N", "ze")["status"], "not_waitlist")
+        self.assertEqual(transfer.classify_seat_status({"ze": "无"}, "Y", "ze")["status"], "unknown")
+        self.assertEqual(transfer.classify_seat_status({"ze": "无"}, "Y", "ze", "loose")["status"], "waitlist")
+        self.assertEqual(transfer.classify_seat_status({"ze": "无"}, "N", "ze", "strict")["status"], "unknown")
+        self.assertEqual(transfer.classify_seat_status({"edw": "有"}, "Y", "yw")["status"], "available")
+        self.assertEqual(transfer.classify_seat_status({"rw": "无", "ydw": "有"}, "Y", "rw")["status"], "available")
+
     def test_dominance_never_hides_normal_plan_for_not_running(self):
         self.assertFalse(transfer._dominates(
             2, 0, 100, (), 0, 30, 100, 1,
@@ -736,6 +746,37 @@ class TestCrawlerAndMainStubbed(TempDBTestCase):
             with self.assertRaises(crawler_mod.CrawlError):
                 c.crawl_tickets("BJP", "SHH", "2026-12-31")
         self.assertEqual(c.status()["interval"], 1.0)
+
+    def test_plan_ticket_mode_splits_requests_and_passes_seat_types(self):
+        from app import main as main_mod
+
+        with db.tx() as conn:
+            conn.executemany(
+                "INSERT INTO stations(telecode,name,pinyin,short,city) VALUES(?,?,?,?,?)",
+                [("BJP", "北京", "bj", "bj", "北京"), ("SHH", "上海", "sh", "sh", "上海")],
+            )
+            conn.executemany(
+                """INSERT INTO train_stops(train_no,station_train_code,train_date,station_no,station_name,telecode,arrive_time,start_time,enabled)
+                   VALUES(?,?,?,?,?,?,?,?,1)""",
+                [("TN_MODE", "G1", "2099-02-01", 1, "北京", "BJP", "----", "08:00"),
+                 ("TN_MODE", "G1", "2099-02-01", 2, "上海", "SHH", "12:00", "12:00")],
+            )
+        legs = [{"key": "TN_MODE|BJP|SHH|2099-02-01", "train_no": "TN_MODE", "train": "G1",
+                 "from": "BJP", "to": "SHH", "date": "2099-02-01", "fno": "01", "tno": "02"}]
+        jid1, ev1 = main_mod._create_job({"status": "running", "done": 0, "total": 0,
+                                          "phase": "tickets", "current": "", "errors": [], "result": {}})
+        with mock.patch.object(main_mod.crawler, "crawl_tickets", return_value={"saved": 1}) as m_tk, \
+             mock.patch.object(main_mod.crawler, "crawl_price") as m_pr:
+            main_mod._plan_tickets_job(jid1, ev1, legs, mode="tickets")
+        m_tk.assert_called_once()
+        m_pr.assert_not_called()
+        jid2, ev2 = main_mod._create_job({"status": "running", "done": 0, "total": 0,
+                                          "phase": "price", "current": "", "errors": [], "result": {}})
+        with mock.patch.object(main_mod.crawler, "crawl_tickets") as m_tk2, \
+             mock.patch.object(main_mod.crawler, "crawl_price", return_value={"saved": 1}) as m_pr2:
+            main_mod._plan_tickets_job(jid2, ev2, legs, mode="prices", seat_types=["ze", "zy"])
+        m_tk2.assert_not_called()
+        self.assertEqual(m_pr2.call_args.args[3], "OM")
 
     def test_default_transfer_wait_values(self):
         import inspect
@@ -1983,6 +2024,196 @@ class TestAuditFixesAndIncludeModes(TempDBTestCase):
 
 
 class TestNationwideTimetablesAndTicketsAPI(TempDBTestCase):
+    def _make_import_source(self):
+        import sqlite3
+
+        path = Path(self._tmp.name) / "source.db"
+        conn = sqlite3.connect(path)
+        conn.executescript(db.SCHEMA)
+        conn.execute(
+            "INSERT INTO raw_payloads(id,api_type,params,source,fetched_at,payload) VALUES(10,'station_screen','{}','test','2026-11-20T10:00:00','{}')"
+        )
+        conn.execute(
+            "INSERT INTO station_screen_coverage(station_telecode,service_date,status,fetched_at,raw_id) VALUES('AAA','2026-11-20','ok','2026-11-20T10:00:00',10)"
+        )
+        conn.executemany(
+            "INSERT INTO stations(telecode,name,pinyin,short,city,lat,lon,coord_status) VALUES(?,?,?,?,?,?,?,?)",
+            [("AAA", "导入甲", "drj", "drj", "甲市", 2.0, 2.0, "missing"),
+             ("BBB", "导入乙", "dry", "dry", "乙市", 3.0, 3.0, "ok")],
+        )
+        conn.execute(
+            "INSERT INTO rail_transit_stops(name,city,transit_zone_id,mode,lat,lon,grid_key,source) VALUES('地铁站','甲市','导入区','subway',1.0,1.0,'g','source')"
+        )
+        conn.execute(
+            """INSERT INTO station_trains(station_telecode,station_name,station_train_code,train_no,
+                 station_train_date,start_train_date,station_no,raw_id)
+               VALUES('AAA','导入甲','G2','TN9','2026-11-20','2026-11-20',1,10)"""
+        )
+        conn.execute(
+            """INSERT INTO train_stops(train_no,station_train_code,train_date,station_no,station_name,telecode,arrive_time,start_time,enabled,raw_id)
+               VALUES('TN9','G2','2026-11-20',1,'导入甲','AAA','----','08:00',1,10)"""
+        )
+        conn.execute(
+            """INSERT INTO tickets(train_no,station_train_code,train_date,from_telecode,to_telecode,
+                 from_station_no,to_station_no,seats,can_web_buy,raw_id)
+               VALUES('TN9','G2','2026-11-20','AAA','BBB','01','02','{"ze":"有"}','Y',10)"""
+        )
+        conn.execute(
+            """INSERT INTO prices(train_no,station_train_code,train_date,from_station_no,to_station_no,seat_type,seat_name,price,raw_id)
+               VALUES('TN9','G2','2026-11-20','01','02','ze','二等座',100.0,10)"""
+        )
+        conn.commit()
+        conn.close()
+        return path
+
+    def test_rail_db_replace_preserves_rules_and_manual_station_fields(self):
+        from app import db_import
+
+        with db.tx() as conn:
+            conn.executemany(
+                "INSERT INTO stations(telecode,name,pinyin,short,city,lat,lon,coord_status,coord_source,transfer_facility_source) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                [("AAA", "本地甲", "bdj", "bdj", "甲市", 1.0, 1.0, "verified", "manual", "manual"),
+                 ("CCC", "本地丙", "bdb", "bdb", "丙市", 4.0, 4.0, "ok", "", ""),
+                 ("DDD", "本地丁", "bdc", "bdc", "丁市", 5.0, 5.0, "verified", "manual", "")],
+            )
+            conn.execute("INSERT INTO transfer_groups(name,note) VALUES('本地组','保留')")
+        source = self._make_import_source()
+        result = db_import.import_db(source, "replace")
+        self.assertTrue(Path(result["backup"]).is_file())
+        rows = {r["telecode"]: r for r in db.rows("SELECT * FROM stations")}
+        self.assertEqual(set(rows), {"AAA", "BBB", "DDD"})
+        self.assertEqual(rows["DDD"]["name"], "本地丁")
+        self.assertEqual(rows["AAA"]["name"], "导入甲")
+        self.assertEqual(rows["AAA"]["lat"], 1.0)
+        self.assertEqual(rows["AAA"]["transfer_facility_source"], "manual")
+        self.assertEqual(db.rows("SELECT name FROM transfer_groups")[0]["name"], "本地组")
+        self.assertEqual(db.rows("SELECT id FROM raw_payloads")[0]["id"], 10)
+
+    def test_rail_db_merge_replaces_snapshots_and_remaps_raw_ids(self):
+        from app import db_import
+
+        with db.tx() as conn:
+            conn.executemany(
+                "INSERT INTO stations(telecode,name,pinyin,short,city) VALUES(?,?,?,?,?)",
+                [("AAA", "本地甲", "bdj", "bdj", "甲市"), ("CCC", "本地丙", "bdb", "bdb", "丙市")],
+            )
+            conn.execute("INSERT INTO transfer_groups(name,note) VALUES('本地组','保留')")
+            conn.execute(
+                "INSERT INTO rail_transit_stops(name,city,transit_zone_id,mode,lat,lon,grid_key,source) VALUES('地铁站','甲市','本地区','subway',1.0,1.0,'g','local')"
+            )
+            conn.execute(
+                "INSERT INTO raw_payloads(id,api_type,params,source,fetched_at,payload) VALUES(1,'station_screen','{}','test','2026-11-19T10:00:00','{}')"
+            )
+            conn.execute(
+                "INSERT INTO raw_payloads(id,api_type,params,source,fetched_at,payload) VALUES(10,'station_screen','{}','local','2026-11-19T11:00:00','{}')"
+            )
+            conn.execute(
+                """INSERT INTO station_trains(station_telecode,station_name,station_train_code,train_no,
+                     station_train_date,start_train_date,station_no,raw_id)
+                   VALUES('AAA','本地甲','G1','TN1','2026-11-20','2026-11-20',1,1)"""
+            )
+            conn.execute(
+                """INSERT INTO tickets(train_no,station_train_code,train_date,from_telecode,to_telecode,
+                     from_station_no,to_station_no,seats,can_web_buy,raw_id)
+                   VALUES('TN1','G1','2026-11-20','AAA','CCC','01','02','{\"ze\":\"无\"}','Y',1)"""
+            )
+            conn.execute(
+                """INSERT INTO tickets(train_no,station_train_code,train_date,from_telecode,to_telecode,
+                     from_station_no,to_station_no,seats,can_web_buy,raw_id)
+                   VALUES('TN10','G10','2026-11-20','AAA','CCC','01','02','{\"ze\":\"无\"}','Y',10)"""
+            )
+        source = self._make_import_source()
+        result = db_import.import_db(source, "merge")
+        self.assertEqual(result["mode"], "merge")
+        self.assertEqual({r["telecode"] for r in db.rows("SELECT telecode FROM stations")}, {"AAA", "BBB", "CCC"})
+        self.assertEqual(db.rows("SELECT name FROM stations WHERE telecode='AAA'")[0]["name"], "导入甲")
+        self.assertEqual([r["station_train_code"] for r in db.rows("SELECT station_train_code FROM station_trains WHERE station_telecode='AAA'")], ["G2"])
+        self.assertEqual({r["train_no"] for r in db.rows("SELECT train_no FROM tickets")}, {"TN1", "TN9", "TN10"})
+        self.assertEqual(db.rows("SELECT raw_id FROM tickets WHERE train_no='TN10'")[0]["raw_id"], 10)
+        self.assertEqual(db.rows("SELECT source FROM raw_payloads WHERE id=10")[0]["source"], "local")
+        imported = db.rows("SELECT raw_id FROM tickets WHERE train_no='TN9'")[0]["raw_id"]
+        self.assertNotEqual(imported, 10)
+        self.assertIsNotNone(db.rows("SELECT id FROM raw_payloads WHERE id=?", (imported,))[0]["id"])
+        self.assertEqual(db.rows("SELECT name FROM transfer_groups")[0]["name"], "本地组")
+        transit = db.rows("SELECT transit_zone_id,source FROM rail_transit_stops")[0]
+        self.assertEqual((transit["transit_zone_id"], transit["source"]), ("导入区", "source"))
+
+    def test_rail_db_merge_empty_screen_removes_old_snapshot(self):
+        import sqlite3
+        from app import db_import
+
+        with db.tx() as conn:
+            conn.execute(
+                """INSERT INTO station_trains(station_telecode,station_name,station_train_code,train_no,
+                     station_train_date,start_train_date,station_no)
+                   VALUES('AAA','本地甲','G1','TN1','2026-11-20','2026-11-20',1)"""
+            )
+        source = self._make_import_source()
+        conn = sqlite3.connect(source)
+        conn.execute("DELETE FROM station_trains")
+        conn.execute("UPDATE station_screen_coverage SET status='empty'")
+        conn.commit()
+        conn.close()
+
+        db_import.import_db(source, "merge")
+        self.assertEqual(db.rows("SELECT COUNT(*) c FROM station_trains WHERE station_telecode='AAA'")[0]["c"], 0)
+        self.assertEqual(db.rows("SELECT status FROM station_screen_coverage WHERE station_telecode='AAA'")[0]["status"], "empty")
+
+    def test_rail_db_merge_removes_cross_midnight_rows_of_same_snapshot_day(self):
+        """快照单位是“站 + 查询日”：跨零点车的 station_train_date 是前一天，必须一起被替换掉。"""
+        from app import db_import
+
+        with db.tx() as conn:
+            conn.execute(
+                """INSERT INTO station_trains(station_telecode,station_name,station_train_code,train_no,
+                     query_date,station_train_date,start_train_date,station_no)
+                   VALUES('AAA','本地甲','G9','TN90','2026-11-20','2026-11-19','2026-11-18',1)"""
+            )
+            conn.execute(
+                """INSERT INTO station_trains(station_telecode,station_name,station_train_code,train_no,
+                     query_date,station_train_date,start_train_date,station_no)
+                   VALUES('AAA','本地甲','G8','TN80','2026-11-21','2026-11-21','2026-11-21',1)"""
+            )
+        db_import.import_db(self._make_import_source(), "merge")
+        left = db.rows("SELECT station_train_code,query_date FROM station_trains "
+                       "WHERE station_telecode='AAA' ORDER BY station_train_code")
+        self.assertEqual([r["station_train_code"] for r in left], ["G2", "G8"],
+                         "同一查询日的跨零点旧行必须被替换，别的查询日不得被误删")
+
+    def test_rail_db_merge_hub_flag_does_not_freeze_geo_fields(self):
+        from app import db_import
+
+        with db.tx() as conn:
+            conn.execute(
+                "INSERT INTO stations(telecode,name,pinyin,short,city,lat,lon,is_major_hub) VALUES('AAA','本地甲','bdj','bdj','甲市',1.0,1.0,1)"
+            )
+        db_import.import_db(self._make_import_source(), "merge")
+        row = db.rows("SELECT lat,lon,is_major_hub FROM stations WHERE telecode='AAA'")[0]
+        self.assertEqual((row["lat"], row["lon"], row["is_major_hub"]), (2.0, 2.0, 1))
+
+    def test_rail_db_source_requires_screen_coverage(self):
+        import sqlite3
+        from app import db_import
+
+        source = self._make_import_source()
+        conn = sqlite3.connect(source)
+        conn.execute("DROP TABLE station_screen_coverage")
+        conn.commit()
+        conn.close()
+        with self.assertRaisesRegex(ValueError, "station_screen_coverage"):
+            db_import.validate_source(source)
+
+    def test_rail_db_upload_endpoint_uses_selected_mode(self):
+        import asyncio
+        from app import main as main_mod
+
+        source = self._make_import_source()
+        upload = main_mod.UploadFile("source.db", source.read_bytes())
+        with mock.patch.object(main_mod.paths, "data_dir", return_value=Path(self._tmp.name)):
+            result = asyncio.run(main_mod.do_import_rail_db(upload, "merge"))
+        self.assertEqual(result["mode"], "merge")
+        self.assertEqual(db.rows("SELECT COUNT(*) c FROM stations")[0]["c"], 2)
+
     def test_tickets_api_enriches_prices_with_zfill2_and_date_isolation(self):
         from app import main as main_mod
 
@@ -2597,6 +2828,172 @@ class TestSchemeCv2(TempDBTestCase):
                 from_station="STA", to_station="STB", date="2026-11-21", cross_radius_km=0.0, fallback_ungeocoded=True
             ))
         self.assertEqual(ctx2.exception.status_code, 400)
+
+    def test_custom_cross_station_closed_set_single_and_cross_city(self):
+        from app import geo
+
+        self._seed_station("STA", "甲站", "甲市", lat=31.200, lon=121.400, status="verified")
+        self._seed_station("STB", "乙站", "乙市", lat=39.900, lon=116.400, status="verified")
+        self._seed_station("STC", "丙站", "甲市", lat=31.210, lon=121.410, status="verified")
+        idx = geo.StationGeoIndex(db.rows("SELECT * FROM stations"), [], [], geo.load_transit_cities())
+        cfg = geo.resolve_cross_cfg(
+            cross_radius_km=100.0, fallback_ungeocoded=True, active_group_ids=[],
+            cross_time_mode="fixed", cross_extra=60, geo_index=idx,
+            cross_mode="custom", cross_stations=["STA", "STB"],
+        )
+        self.assertEqual(cfg["active_group_ids"], set())
+        self.assertFalse(cfg["fallback_ungeocoded"])
+        cities = (
+            {"STA": "甲市", "STB": "乙市", "STC": "甲市"},
+            {"甲市": {"STA", "STC"}, "乙市": {"STB"}},
+            {"STA": "STA", "STB": "STB", "STC": "STC"},
+        )
+        available = {"STA", "STB", "STC"}
+        cand = geo.cross_candidates("STA", "甲站", available, cities, idx, cfg)
+        self.assertEqual({dk for dk, _ in cand}, {"STA", "STB"})
+        self.assertEqual(geo.eval_cross_pair("STA", "STB", idx, cfg)["source_rule"], "custom")
+        self.assertEqual(geo.eval_cross_pair("STA", "STB", idx, cfg)["effective_extra"], 60)
+        self.assertIsNone(geo.eval_cross_pair("STA", "STC", idx, cfg))
+
+        single = geo.resolve_cross_cfg(
+            cross_time_mode="fixed", cross_extra=60, geo_index=idx,
+            cross_mode="custom", cross_stations=["STA"],
+        )
+        single_cand = geo.cross_candidates("STA", "甲站", available, cities, idx, single)
+        self.assertEqual([dk for dk, _ in single_cand], ["STA"])
+        self.assertTrue(single_cand[0][1]["same"])
+        self.assertEqual(geo.cross_candidates("STC", "丙站", available, cities, idx, single), [])
+
+        db.save_transfer_pair_override("STA", "STB", "block", note="自定义也须遵守禁止规则")
+        blocked_idx = geo.StationGeoIndex(
+            db.rows("SELECT * FROM stations"), db.list_transfer_groups(),
+            db.list_transfer_pair_overrides(), geo.load_transit_cities(),
+        )
+        self.assertIsNone(geo.eval_cross_pair("STA", "STB", blocked_idx, cfg))
+
+    def test_custom_cross_api_resolves_query_and_rejects_empty(self):
+        from app import main as main_mod
+
+        self._seed_station("STA", "甲站", "甲市", lat=31.200, lon=121.400, status="verified")
+        self._seed_station("STB", "乙站", "乙市", lat=39.900, lon=116.400, status="verified")
+        with mock.patch.object(main_mod, "_start_job_thread") as start_job:
+            result = main_mod.start_transfers(main_mod.TransferSearchReq(
+                from_station="STA", to_station="STB", date="2026-11-21",
+                cross_mode="custom", cross_station_query="甲站，乙站", cross_station_mode="mixed",
+            ))
+            self.assertIn("job_id", result)
+            body = start_job.call_args.kwargs["args"][2]
+            self.assertEqual(body.cross_stations, ["STA", "STB"])
+        with self.assertRaises(main_mod.HTTPException) as empty:
+            main_mod.start_transfers(main_mod.TransferSearchReq(
+                from_station="STA", to_station="STB", date="2026-11-21", cross_mode="custom",
+            ))
+        self.assertEqual(empty.exception.status_code, 400)
+        with mock.patch.object(main_mod.transfer, "search", return_value={}) as search:
+            main_mod.transfers(
+                "STA", "STB", "2026-11-21", cross_mode="custom", cross_stations="STA,STB",
+            )
+            self.assertEqual(search.call_args.kwargs["cross_stations"], ["STA", "STB"])
+
+    def test_custom_cross_survives_geo_gate_on_both_entry_points(self):
+        """闸门关闭时只归零依赖坐标的参数；自定义异站站集必须仍然生效（GET 与后台任务同口径）。"""
+        import inspect as _inspect
+        from app import main as main_mod
+
+        self._seed_station("STA", "甲站", "甲市", lat=31.2, lon=121.4, status="verified")
+        self._seed_station("STB", "乙站", "乙市", lat=39.9, lon=116.4, status="verified")
+        self.assertFalse(db.geo_experimental(), "该用例验证的就是默认关闭态")
+        real_sig = _inspect.signature(transfer.search)
+        captured = {}
+
+        def fake_search(*a, **k):
+            captured["bound"] = real_sig.bind(*a, **k).arguments
+            return {"transfers": [], "direct": []}
+
+        # ① GET：custom + 已选站 → 异站仍开启，半径/换乘组/枢纽折价照旧归零
+        with mock.patch.object(transfer, "search", fake_search):
+            res = main_mod.transfers("STA", "STB", "2026-11-21", cross_mode="custom",
+                                     cross_stations="STA,STB", cross_radius_km=20.0,
+                                     transit_discount_on=True)
+        self.assertFalse(res["geo_experimental"])
+        self.assertIs(captured["bound"]["allow_cross_station"], True)
+        self.assertEqual(captured["bound"]["cross_stations"], ["STA", "STB"])
+        self.assertEqual(captured["bound"]["cross_radius_km"], 0.0)
+        self.assertIs(captured["bound"]["transit_discount_on"], False)
+        self.assertFalse(captured["bound"]["active_group_ids"])
+
+        # ② 半径模式不受影响：闸门关闭时依旧只搜同站
+        with mock.patch.object(transfer, "search", fake_search):
+            main_mod.transfers("STA", "STB", "2026-11-21", cross_mode="radius",
+                               cross_radius_km=20.0)
+        self.assertIs(captured["bound"]["allow_cross_station"], False)
+
+        # ③ 用户显式只要同站时，custom 也不得擅自放开异站
+        with mock.patch.object(transfer, "search", fake_search):
+            main_mod.transfers("STA", "STB", "2026-11-21", allow_cross_station=False,
+                               cross_mode="custom", cross_stations="STA,STB")
+        self.assertIs(captured["bound"]["allow_cross_station"], False)
+
+        # ④ 后台任务入口（/api/transfers/start 的工作线程）同一口径
+        job_body = main_mod.TransferSearchReq(
+            from_station="STA", to_station="STB", date="2026-11-21",
+            cross_mode="custom", cross_stations=["STA", "STB"], cross_radius_km=20.0,
+        )
+        with mock.patch.object(transfer, "search", fake_search):
+            main_mod._transfer_search_job("no-such-job", threading.Event(), job_body)
+        self.assertIs(captured["bound"]["allow_cross_station"], True)
+        self.assertEqual(captured["bound"]["cross_radius_km"], 0.0)
+
+        radius_body = main_mod.TransferSearchReq(
+            from_station="STA", to_station="STB", date="2026-11-21",
+            cross_mode="radius", cross_radius_km=20.0,
+        )
+        with mock.patch.object(transfer, "search", fake_search):
+            main_mod._transfer_search_job("no-such-job-2", threading.Event(), radius_body)
+        self.assertIs(captured["bound"]["allow_cross_station"], False)
+
+    def test_custom_cross_search_single_and_cross_city_pairs(self):
+        self._seed_station("ORG", "起点", "起点市", lat=30.0, lon=120.0, status="verified")
+        self._seed_station("STA", "甲站", "甲市", lat=31.200, lon=121.400, status="verified")
+        self._seed_station("STB", "乙站", "乙市", lat=39.900, lon=116.400, status="verified")
+        self._seed_station("MID", "中间站", "中间市", lat=30.2, lon=120.2, status="verified")
+        self._seed_station("DST", "终点", "终点市", lat=30.1, lon=120.1, status="verified")
+        self._add_service("T_OA", "G101", [("ORG", "起点", "07:00", "07:00"), ("STA", "甲站", "08:00", "08:00")])
+        self._add_service("T_AD", "G102", [("STA", "甲站", "10:00", "10:00"), ("DST", "终点", "11:00", "11:00")])
+        self._add_service("T_OB", "G103", [("ORG", "起点", "07:00", "07:00"), ("STB", "乙站", "08:00", "08:00")])
+        self._add_service("T_BD", "G104", [("STB", "乙站", "10:00", "10:00"), ("DST", "终点", "11:00", "11:00")])
+        self._add_service("T_AM", "G105", [("STA", "甲站", "10:00", "10:00"), ("MID", "中间站", "11:00", "11:00")])
+        self._add_service("T_MD", "G106", [("MID", "中间站", "12:00", "12:00"), ("DST", "终点", "13:00", "13:00")])
+
+        def signatures(stations):
+            res = transfer.search(
+                "ORG", "DST", "2026-11-21", min_wait=5, max_wait=180, max_legs=2,
+                expand_city=False, prune_level="unbounded", limit=0,
+                cross_mode="custom", cross_stations=stations,
+                cross_time_mode="fixed", cross_extra=60,
+            )
+            return {(p["legs"][0]["to_telecode"], p["legs"][1]["from_telecode"], p["transfers"][0]["same"])
+                    for p in res["transfers"]}
+
+        self.assertEqual(signatures(["STA"]), {("STA", "STA", True)})
+        self.assertEqual(signatures(["STB"]), {("STB", "STB", True)})
+        both = signatures(["STA", "STB"])
+        self.assertIn(("STA", "STA", True), both)
+        self.assertIn(("STB", "STB", True), both)
+        self.assertIn(("STA", "STB", False), both)
+
+        def three_leg(stations):
+            return transfer.search(
+                "ORG", "DST", "2026-11-21", min_wait=5, max_wait=180, max_legs=3,
+                expand_city=False, prune_level="unbounded", limit=0,
+                cross_mode="custom", cross_stations=stations,
+                cross_time_mode="fixed", cross_extra=60,
+            )["transfers"]
+
+        without_mid = three_leg(["STA", "STB"])
+        self.assertFalse(any(len(p["legs"]) >= 3 for p in without_mid))
+        with_mid = three_leg(["STA", "MID"])
+        self.assertTrue(any(len(p["legs"]) >= 3 for p in with_mid))
 
     def test_high_low_latitude_grid_accuracy_and_top25_truncation(self):
         from app import geo
@@ -4502,6 +4899,46 @@ class TestTrainFeaturesAndBadges(TempDBTestCase):
         ):
             self.assertIn(token, html)
 
+    def test_ticket_query_controls_and_status_filter_wiring(self):
+        html = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
+        for token in (
+            'id="s-query-mode"',
+            'id="s-seat-options"',
+            'id="s-status-available"',
+            'id="s-status-waitlist"',
+            'id="s-status-not-waitlist"',
+            'id="s-status-unknown"',
+            'id="s-status-level"',
+            "function seatStatus(l,seat,level=currentStatusLevel())",
+            "seat_types:selectedSeatTypes()",
+            "match_level:currentStatusLevel()",
+            "activeStatuses.includes(seatStatus(l,s,statusLevel).status)",
+        ):
+            self.assertIn(token, html)
+
+    def test_custom_cross_station_controls_and_payload_wiring(self):
+        html = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
+        for token in (
+            'id="s-cross-station-mode"',
+            'id="s-cross-custom-area"',
+            'id="s-xcross-mode"',
+            'id="s-xcross-chips"',
+            "xcross:{mode:'s-xcross-mode'",
+            "cross_mode:customCrossActive?'custom':'radius'",
+            "cross_stations:customCrossActive?xcrossStations:[]",
+            "cross_station_query:customCrossActive?xcrossQuery:''",
+            "cross_station_mode:customCrossActive?xcrossMode:null",
+            "custom_cross_stations",
+            "custom_cross_stations",
+            # 实验性地理闸门只管依赖坐标的参数，自定义站集不得被一起禁用
+            "const allowCross=!isDirect&&(!geoOff||customCrossActive)&&raw.transferScope!=='only_same'",
+            "const gateLock=off&&!customCrossModeActive();",
+            'id="s-cross-custom-box"',
+            "$('s-cross-station-mode').onchange=()=>{crossPrefsChanged();applyGeoGate();}",
+            "自定义异站选站不依赖坐标，仍然生效",
+        ):
+            self.assertIn(token, html)
+
 
 class TestRailLineInference(TempDBTestCase):
     def test_all_line_stations_exist_in_official_station_names(self):
@@ -4628,6 +5065,27 @@ class TestRailLineInference(TempDBTestCase):
             fresh = rail_lines.infer_leg_lines("福州", "延平", train_code="G163", train_style="CR400BF-Z")
             rail_lines.attach_schedule_speed(fresh, km, minutes)
             self.assertNotIn("schedule_speed", fresh)
+
+    def test_schedule_speed_normalizes_legacy_text_distances(self):
+        from app import rail_lines
+
+        with db.tx() as conn:
+            conn.executemany(
+                """INSERT INTO station_trains(station_telecode,station_name,station_train_code,train_no,
+                     station_train_date,station_no,distance) VALUES(?,?,?,?,?,?,?)""",
+                [
+                    ("FZS", "福州", "G168", "TN_TEXT_DIST", "2026-11-20", 1, "100"),
+                    ("YPS", "延平", "G168", "TN_TEXT_DIST", "2026-11-20", 2, "220"),
+                ],
+            )
+        distances = transfer.load_leg_distances(["TN_TEXT_DIST"])
+        self.assertEqual(distances[("TN_TEXT_DIST", "FZS")], 100)
+        self.assertEqual(distances[("TN_TEXT_DIST", "YPS")], 220)
+        rl = rail_lines.infer_leg_lines("福州", "延平", train_code="G168", train_style="CR400BF-Z")
+        leg = {"rail_lines": rl, "train_no": "TN_TEXT_DIST", "from_telecode": "FZS",
+               "to_telecode": "YPS", "duration_min": 60}
+        transfer.attach_leg_schedule_speed(leg, distances)
+        self.assertEqual(rl["schedule_speed"]["avg_kmh"], 120.0)
 
     def test_timetable_duration_handles_midnight_and_missing_terminal_departure(self):
         from app import main as main_mod
@@ -4783,7 +5241,8 @@ class TestRailLineInference(TempDBTestCase):
                       'id="g-sync-facilities"', '官方标注中转换乘', '不推荐',
                       'data-tab="screen"', 'id="sc-refresh"', '/api/station_trains/batch', 'function runningFigLabel',
                       'id="cs-scope"', 'id="cs-province"', 'id="cs-start"', '/api/crawl/scope/preview',
-                      '当日不开行', 'berthSpecs', '接口未提供'):
+                      '当日不开行', 'berthSpecs', '接口未提供',
+                      'id="i-db-file"', '/api/import/rail_db'):
             self.assertIn(token, html)
 
 

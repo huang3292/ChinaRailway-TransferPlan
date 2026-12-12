@@ -37,6 +37,7 @@ FALLBACK_MAX_KM = 60.0
 FALLBACK_MAX_CITY_SPREAD_KM = 100.0
 FALLBACK_AUTO_DISABLE_PCT = 98.0
 MAX_RADIUS_NEIGHBORS = 25
+MAX_CUSTOM_CROSS_STATIONS = 30
 NOMINATIM_COOLDOWN_SEC = 1.5
 
 # 半开区间分档端点：用于 (0, 3], (3, 10], (10, 20], (20, 35], (35, 100] 连续线性插值
@@ -500,18 +501,33 @@ def resolve_cross_cfg(
     active_group_ids: list[int] | None = None,
     fallback_ungeocoded: bool = False,
     geo_index: StationGeoIndex | None = None,
+    cross_mode: str = "radius",
+    cross_stations: list[str] | None = None,
 ) -> dict:
     mode = "fixed" if str(cross_time_mode or "smart").lower() == "fixed" else "smart"
+    candidate_mode = str(cross_mode or "radius").strip().lower()
+    if candidate_mode not in ("radius", "custom"):
+        raise ValueError("cross_mode 必须为 radius 或 custom")
+    custom_stations = {str(x).strip().upper() for x in (cross_stations or []) if str(x).strip()}
+    if candidate_mode == "custom":
+        if not custom_stations:
+            raise ValueError("自定义异站模式至少需要 1 个车站")
+        if len(custom_stations) > MAX_CUSTOM_CROSS_STATIONS:
+            raise ValueError(f"自定义异站模式最多选择 {MAX_CUSTOM_CROSS_STATIONS} 个车站")
+        gids = set()
+        fb = False
+    else:
+        if active_group_ids is None:
+            gids = set(geo_index.default_group_ids) if geo_index else set()
+        else:
+            gids = {int(x) for x in active_group_ids}
+        fb = bool(fallback_ungeocoded)
     rad = max(0.0, min(MAX_CROSS_RADIUS_KM, float(DEFAULT_CROSS_RADIUS_KM if cross_radius_km is None else cross_radius_km)))
+    # WHY: R=0 表示关闭按物理距离建边；若同时残留开启 fallback_ungeocoded 会退回老同城误连。
+    fb = fb and (rad > 0.0)
     disc_on = bool(transit_discount_on)
     disc_min = max(0, min(60, int(DEFAULT_TRANSIT_DISCOUNT_MIN if transit_discount_min is None else transit_discount_min)))
     prox_m = max(200, min(5000, int(DEFAULT_TRANSIT_PROXIMITY_M if transit_proximity_m is None else transit_proximity_m)))
-    if active_group_ids is None:
-        gids = set(geo_index.default_group_ids) if geo_index else set()
-    else:
-        gids = {int(x) for x in active_group_ids}
-    # WHY: R=0 表示关闭按物理距离建边；若同时残留开启 fallback_ungeocoded 会退回老同城误连。
-    fb = bool(fallback_ungeocoded) and (rad > 0.0)
     return {
         "fixed_extra": max(0, min(360, int(cross_extra))),
         "radius_km": rad,
@@ -521,6 +537,8 @@ def resolve_cross_cfg(
         "transit_proximity_m": prox_m,
         "active_group_ids": gids,
         "fallback_ungeocoded": fb,
+        "cross_mode": candidate_mode,
+        "custom_stations": custom_stations,
     }
 
 
@@ -531,7 +549,11 @@ def min_possible_cross_extra(geo_index: StationGeoIndex | None, cfg: dict) -> in
     else:
         base = MIN_SAFE_CROSS_EXTRA
     if geo_index:
-        for ov in geo_index.pair_overrides.values():
+        custom = cfg.get("cross_mode") == "custom"
+        allowed = cfg.get("custom_stations", set())
+        for (a, b), ov in geo_index.pair_overrides.items():
+            if custom and (a not in allowed or b not in allowed):
+                continue
             if ov["mode"] == "allow" and ov.get("custom_extra_min") is not None:
                 base = min(base, int(ov["custom_extra_min"]))
         for gid in cfg["active_group_ids"]:
@@ -569,6 +591,10 @@ def eval_cross_pair(tc_from: str, tc_to: str, geo_index: StationGeoIndex, cfg: d
     """严格按不叠加优先链评估异站换乘：block > allow > active_group > radius(ok/verified) > fallback。"""
     if not tc_from or not tc_to or tc_from == tc_to:
         return None
+    custom_mode = cfg.get("cross_mode") == "custom"
+    custom_stations = cfg.get("custom_stations", set())
+    if custom_mode and (tc_from not in custom_stations or tc_to not in custom_stations):
+        return None
     pk = (tc_from, tc_to) if tc_from <= tc_to else (tc_to, tc_from)
     ov = geo_index.pair_overrides.get(pk)
     if ov and ov["mode"] == "block":
@@ -587,6 +613,8 @@ def eval_cross_pair(tc_from: str, tc_to: str, geo_index: StationGeoIndex, cfg: d
     group_matched, group_extra = _group_edge_match(tc_from, tc_to, geo_index, cfg["active_group_ids"])
     if ov and ov["mode"] == "allow":
         source_rule = "override"
+    elif custom_mode:
+        source_rule = "custom"
     elif group_matched:
         source_rule = "group"
     elif dist_km is not None and cfg["radius_km"] > 0 and dist_km <= cfg["radius_km"]:
@@ -782,15 +810,44 @@ def cross_candidates(
         "is_fallback": False,
         "is_suspect": False,
     }
+    city_of, city_groups, tele_of = cities
+    sk_tc = tele_of.get(sk) or (tele_of.get(s_name) if s_name else None) or sk
+    custom_mode = cfg.get("cross_mode") == "custom"
+    custom_stations = cfg.get("custom_stations", set())
+    if custom_mode and sk_tc not in custom_stations:
+        return []
     out: list[tuple[str, dict]] = [(sk, same_meta)]
     if not allow_cross:
         return out
 
-    city_of, city_groups, tele_of = cities
-    sk_tc = tele_of.get(sk) or (tele_of.get(s_name) if s_name else None) or sk
-
     if geo_index is None:
-        if cfg.get("fallback_ungeocoded"):
+        if custom_mode:
+            for tc in sorted(custom_stations):
+                if tc == sk_tc or tc in exclude:
+                    continue
+                dk_key = tc if tc in available else None
+                if not dk_key:
+                    continue
+                ex = cfg["fixed_extra"] if cfg["time_mode"] == "fixed" else MIN_SAFE_CROSS_EXTRA
+                out.append((dk_key, {
+                    "same": False,
+                    "extra_min": ex,
+                    "base_extra": ex,
+                    "hub_extra": 0,
+                    "transit_discount": 0,
+                    "transit_discount_min": 0,
+                    "effective_extra": ex,
+                    "source_rule": "custom",
+                    "source": "custom",
+                    "distance_km": None,
+                    "rail_access_mode": "none",
+                    "transit_reason": "自定义换乘车站（缺地理索引，按保守加时）",
+                    "transit_cities": [],
+                    "coord_confidence": 0.0,
+                    "is_fallback": False,
+                    "is_suspect": False,
+                }))
+        elif cfg.get("fallback_ungeocoded"):
             c = city_of.get(sk) or city_of.get(s_name or "")
             if c:
                 for x in sorted(city_groups[c]):
@@ -824,57 +881,61 @@ def cross_candidates(
             return nm
         return None
 
-    # 半径近邻单独按距离升序取 Top-25（固定在路网可用集上，先截断再扣除路径 exclude，保证多程 BFS 反向可达下界严格可容许）
-    radius_tcs: list[str] = []
-    if cfg["radius_km"] > 0:
-        for nb_tc, dist in geo_index.max_neighbors.get(sk_tc, ()):
-            if dist > cfg["radius_km"]:
-                break
-            if _resolve_avail_key(nb_tc) is None:
-                continue
-            ov_k = (sk_tc, nb_tc) if sk_tc <= nb_tc else (nb_tc, sk_tc)
-            ov = geo_index.pair_overrides.get(ov_k)
-            if ov and ov["mode"] == "block":
-                continue
-            radius_tcs.append(nb_tc)
-    if len(radius_tcs) > MAX_RADIUS_NEIGHBORS:
-        radius_tcs = radius_tcs[:MAX_RADIUS_NEIGHBORS]
-        if truncation_out is not None and not truncation_out[0]:
-            truncation_out[0] = True
+    if custom_mode:
+        # WHY: 自定义模式是封闭站集，不再并入半径/换乘组/allow/回退候选，否则用户未选的车站仍会被偷偷建边。
+        cand_tcs: set[str] = {tc for tc in custom_stations if tc != sk_tc}
+    else:
+        # 半径近邻单独按距离升序取 Top-25（固定在路网可用集上，先截断再扣除路径 exclude，保证多程 BFS 反向可达下界严格可容许）
+        radius_tcs: list[str] = []
+        if cfg["radius_km"] > 0:
+            for nb_tc, dist in geo_index.max_neighbors.get(sk_tc, ()):
+                if dist > cfg["radius_km"]:
+                    break
+                if _resolve_avail_key(nb_tc) is None:
+                    continue
+                ov_k = (sk_tc, nb_tc) if sk_tc <= nb_tc else (nb_tc, sk_tc)
+                ov = geo_index.pair_overrides.get(ov_k)
+                if ov and ov["mode"] == "block":
+                    continue
+                radius_tcs.append(nb_tc)
+        if len(radius_tcs) > MAX_RADIUS_NEIGHBORS:
+            radius_tcs = radius_tcs[:MAX_RADIUS_NEIGHBORS]
+            if truncation_out is not None and not truncation_out[0]:
+                truncation_out[0] = True
 
-    cand_tcs: set[str] = {tc for tc in radius_tcs if tc not in exclude}
+        cand_tcs = {tc for tc in radius_tcs if tc not in exclude}
 
-    for gid in cfg["active_group_ids"]:
-        g = geo_index.groups_by_id.get(gid)
-        if not g:
-            continue
-        mems = g["members"]
-        if sk_tc not in mems:
-            continue
-        if g["connect_mode"] == "hub_star":
-            hub = g.get("hub_telecode") or ""
-            if sk_tc == hub:
+        for gid in cfg["active_group_ids"]:
+            g = geo_index.groups_by_id.get(gid)
+            if not g:
+                continue
+            mems = g["members"]
+            if sk_tc not in mems:
+                continue
+            if g["connect_mode"] == "hub_star":
+                hub = g.get("hub_telecode") or ""
+                if sk_tc == hub:
+                    cand_tcs.update(mems)
+                elif hub:
+                    cand_tcs.add(hub)
+            else:
                 cand_tcs.update(mems)
-            elif hub:
-                cand_tcs.add(hub)
-        else:
-            cand_tcs.update(mems)
 
-    for (a, b), ov in geo_index.pair_overrides.items():
-        if ov["mode"] == "allow":
-            if a == sk_tc:
-                cand_tcs.add(b)
-            elif b == sk_tc:
-                cand_tcs.add(a)
+        for (a, b), ov in geo_index.pair_overrides.items():
+            if ov["mode"] == "allow":
+                if a == sk_tc:
+                    cand_tcs.add(b)
+                elif b == sk_tc:
+                    cand_tcs.add(a)
 
-    if cfg["fallback_ungeocoded"]:
-        c = city_of.get(sk_tc) or city_of.get(s_name or "")
-        if c:
-            sk_has = sk_tc in geo_index.coords
-            for x in city_groups.get(c, ()):
-                xtc = tele_of.get(x, x)
-                if xtc != sk_tc and (not sk_has or xtc not in geo_index.coords):
-                    cand_tcs.add(xtc)
+        if cfg["fallback_ungeocoded"]:
+            c = city_of.get(sk_tc) or city_of.get(s_name or "")
+            if c:
+                sk_has = sk_tc in geo_index.coords
+                for x in city_groups.get(c, ()):
+                    xtc = tele_of.get(x, x)
+                    if xtc != sk_tc and (not sk_has or xtc not in geo_index.coords):
+                        cand_tcs.add(xtc)
 
     cand_tcs.discard(sk_tc)
     seen_dk: set[str] = {sk}

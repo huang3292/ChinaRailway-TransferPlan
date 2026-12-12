@@ -585,6 +585,38 @@ def _resolve_live_ticket(
     return None
 
 
+SEAT_STATUS_ALIASES = {
+    "rw": ("rw", "ydw"), "yw": ("yw", "edw"), "dwo": ("srrb", "dwo", "fwo"),
+    "gr": ("gr",), "swz": ("swz",), "tz": ("tz",), "yxyz": ("yxyz",),
+    "zy": ("zy",), "ze": ("ze",), "rz": ("rz",), "yz": ("yz",), "wz": ("wz",),
+}
+
+
+def classify_seat_status(seats: dict | None, can_web_buy: str | None,
+                         seat_type: str, match_level: str = "standard") -> dict:
+    keys = SEAT_STATUS_ALIASES.get(seat_type, (seat_type,))
+    values = [seats.get(k) for k in keys if seats and k in seats]
+    texts = [(v, str(v).strip()) for v in values if v not in (None, "")]
+    raw = texts[0][0] if texts else None
+    for value, text in texts:
+        if text == "有" or (text.isdigit() and int(text) > 0):
+            return {"status": "available", "inferred": False, "raw": value}
+    for value, text in texts:
+        if any(k in text for k in ("不可候补", "无法候补", "停售")):
+            return {"status": "not_waitlist", "inferred": False, "raw": value}
+    for value, text in texts:
+        if "候补" in text:
+            return {"status": "waitlist", "inferred": False, "raw": value}
+    if not values or match_level == "strict":
+        return {"status": "unknown", "inferred": False, "raw": raw}
+    if str(can_web_buy or "").upper() in ("N", "IS_TIME_NOT_BUY"):
+        return {"status": "not_waitlist", "inferred": False, "raw": raw}
+    no_ticket = any(str(v).strip() in ("无", "0") for v in values)
+    if match_level == "loose" and no_ticket and str(can_web_buy or "").upper() == "Y":
+        return {"status": "waitlist", "inferred": True, "raw": raw}
+    return {"status": "unknown", "inferred": False, "raw": raw}
+
+
 def _enrich(leg: dict, train_no: str, fno, tno, ftc, ttc, dep_date: str,
             prices: dict, seats: dict, code: str = "", km=None,
             duration_min: int | None = None, cal: dict | None = None,
@@ -655,6 +687,12 @@ def _enrich(leg: dict, train_no: str, fno, tno, ftc, ttc, dep_date: str,
             leg["can_web_buy"] = cwb
             if fetched_at:
                 leg["ticket_updated"] = fetched_at.replace("T", " ")[:16]
+
+    if "seats" in leg:
+        leg["seat_statuses"] = {
+            seat: classify_seat_status(leg["seats"], leg.get("can_web_buy"), seat)
+            for seat in leg["seats"]
+        }
 
     st, scr_flag = _lookup_train_meta(train_no, live_tn, code, style_map=style_map)
     if st:
@@ -4340,7 +4378,16 @@ def _candidate_trains(fkeys: set[str], tkeys: set[str]) -> set[str]:
     return out
 
 
+def _distance_value(distance):
+    # WHY: SQLite INTEGER 列在旧库/外部导入中可能实际存入文本；统一在读取时归一化，避免均速计算出现 str-str。
+    try:
+        return int(str(distance).strip())
+    except (TypeError, ValueError):
+        return None
+
+
 def _put_leg_distance(out: dict, conflicts: set, train_no: str, keys, distance) -> None:
+    distance = _distance_value(distance)
     if distance is None:
         return
     for key in keys:
@@ -4401,6 +4448,7 @@ def attach_leg_schedule_speed(leg: dict, distance_map: dict) -> None:
             if key and (tn, key) in distance_map:
                 b = distance_map[(tn, key)]
                 break
+        a, b = _distance_value(a), _distance_value(b)
         if a is not None and b is not None and b > a:
             rail_lines.attach_schedule_speed(rl, b - a, leg.get("duration_min"))
             return
@@ -4653,7 +4701,9 @@ def search(from_q: str, to_q: str, date: str,
            province_mode: str = "off",
            allow_provinces: str | list[str] = "",
            exclude_provinces: str | list[str] = "",
-           block_unknown_prov: bool = False) -> dict:
+           block_unknown_prov: bool = False,
+           cross_mode: str = "radius",
+           cross_stations: list[str] | None = None) -> dict:
     # limit 归一：0/负数视为“尽量多”，但始终受 MAX_RESULT_LIMIT 保护。
     limit = MAX_RESULT_LIMIT if not limit or limit < 0 else min(int(limit), MAX_RESULT_LIMIT)
     preset = PRUNE_PRESETS.get(prune_level, PRUNE_PRESETS["balanced"])
@@ -4792,6 +4842,8 @@ def search(from_q: str, to_q: str, date: str,
         active_group_ids=active_group_ids,
         fallback_ungeocoded=fallback_ungeocoded,
         geo_index=geo_index,
+        cross_mode=cross_mode,
+        cross_stations=cross_stations,
     )
     truncation_flag = [False]
 
@@ -5188,6 +5240,22 @@ def search(from_q: str, to_q: str, date: str,
         }
     radius_truncated = bool(truncation_flag[0])
     zero_override_active = bool(geo_index and geo_index.has_zero_override)
+    if cross_cfg["cross_mode"] == "custom":
+        cross_note = (
+            f"自定义异站站集{len(cross_cfg['custom_stations'])}站·"
+            + (f"固定预留{cross_cfg['fixed_extra']}分钟" if cross_cfg["time_mode"] == "fixed" else "按站间距离连续加时")
+        )
+    else:
+        cross_note = (
+            f"异站半径{cross_cfg['radius_km']:g}km·按距连续加时"
+            + (
+                f"(同圈群≤{cross_cfg['transit_proximity_m']}m重轨估算最高-{cross_cfg['transit_discount_min']}分)"
+                if cross_cfg["transit_discount_min"]
+                else ""
+            )
+            if cross_cfg["time_mode"] == "smart"
+            else f"异站半径{cross_cfg['radius_km']:g}km·固定预留{cross_cfg['fixed_extra']}分钟"
+        )
 
     return {
         "from": from_q, "to": to_q, "date": date,
@@ -5226,6 +5294,8 @@ def search(from_q: str, to_q: str, date: str,
             "exclude_provinces": sorted(exc_provs),
             "block_unknown_prov": bool(block_unknown_prov),
             "cross_radius_km": cross_cfg["radius_km"],
+            "cross_mode": cross_cfg["cross_mode"],
+            "cross_stations": sorted(cross_cfg["custom_stations"]),
             "cross_time_mode": cross_cfg["time_mode"],
             "cross_extra": cross_cfg["fixed_extra"],
             "transit_discount_on": cross_cfg["transit_discount_on"],
@@ -5241,16 +5311,7 @@ def search(from_q: str, to_q: str, date: str,
             f"{legs_note}"
             f"{'换乘/车型约束生效：搜前已自动关闭束宽与支配剪枝（其余剪枝参数仍生效） · ' if auto_relaxed else ''}"
             f"时间基准：北京时间(UTC+8) · "
-            + (
-                f"异站半径{cross_cfg['radius_km']:g}km·按距连续加时"
-                + (
-                    f"(同圈群≤{cross_cfg['transit_proximity_m']}m重轨估算最高-{cross_cfg['transit_discount_min']}分)"
-                    if cross_cfg["transit_discount_min"]
-                    else ""
-                )
-                if cross_cfg["time_mode"] == "smart"
-                else f"异站半径{cross_cfg['radius_km']:g}km·固定预留{cross_cfg['fixed_extra']}分钟"
-            )
+            + cross_note
             + (" · [Top-25近邻已截断]" if radius_truncated else "")
             + (" · [含未验证坐标同城回退90m]" if cross_cfg["fallback_ungeocoded"] else "")
             + " · 无当日数据时按最近日期推算，按始发日+running_fig完整周期校验；不开行车次保留显示但不自动查票/查价"
